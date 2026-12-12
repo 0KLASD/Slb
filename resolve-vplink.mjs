@@ -1,0 +1,2291 @@
+#!/usr/bin/env node
+// resolve-vplink.mjs
+//
+// Resolve a VPLINK (vplink.in) "safelink" to its real destination.
+//
+// How the chain works (verified on https://vplink.in/HceiF):
+//   vplink.in/<code>  ("Please Wait.. Opening Link")
+//     -> partner blog gate (e.g. pipefitter.in/studyinsurances/studyeducations/?...)
+//     -> article with a countdown / Continue button
+//     -> learn_more.php  (branches on the user_eiop cookie)
+//     -> second gate page / article
+//     -> timed probe of vplink.in/<code>
+//     -> vplink "open" page with  var firstp = { url: "https://.../?param=<base64>" }
+//     -> base64 decodes to the real destination (e.g. telegram.me/...)
+//
+// Fast path (default): the article/timer is client-side only. The first vplink
+// response establishes the session and its JS redirect reveals the partner gate
+// URL; a second request to the same vplink URL with that gate as Referer
+// immediately returns the "open" page. Two requests, roughly 2-3 seconds.
+//
+// Slow fallback (--slow): if the fast probe misses, wait the page's own
+// countdown and emulate the Continue click (it deletes the cookie that
+// `removeCookie*()` deletes in the page's JS).
+//
+// LinkForge links (https://url.shortners.workers.dev/<code>) hide the target
+// behind a Cloudflare Turnstile. The default path solves that widget through
+// the resolvr API (~1.5s) and walks freeshare -> remso -> safelink over plain
+// HTTP, including the safelink's own Turnstile. If the API is unavailable
+// (--no-resolvr) or the HTTP walk dead-ends, the resolver launches a normal
+// Chromium under Xvfb, reads the freeshare URL from Chrome's History, then
+// drives the same chain with CDP. That chain often ends at an ad-group invite;
+// the real bot deep link is returned instead (see ad_url).
+//
+// Usage:
+//   node resolve-vplink.mjs https://vplink.in/HceiF
+//   node resolve-vplink.mjs https://vplink.in/HceiF --json
+//   node resolve-vplink.mjs https://vplink.in/HceiF --proxy 'https://host:7143'
+//
+// A built-in edge proxy is used by default: VPLINK usually shows "VPN Detected"
+// to datacenter/VPS IPs. Pass --proxy '' to go direct.
+//
+// LinkForge additionally needs Chromium and (on headless Linux) Xvfb; it is
+// launched directly, not through Playwright.
+//
+// No external dependencies.
+
+import vm from 'node:vm';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+
+const VERSION = '1.5.6';
+
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
+
+// VPLINK blocks datacenter IPs with "VPN Detected"; this is the same built-in
+// edge proxy as the Python resolver. Override with --proxy; pass an empty
+// string to go direct.
+const HARDCODED_PROXY =
+  'https://06h5ts26v2vaci8rqktj38l42i3tp6a9vcaaskri2i37sm3cmdnk8rdpf0' +
+  '.by-us-fmt-5-edge-3.bringyour.com:7143';
+
+const DEFAULTS = {
+  maxHops: 60,
+  timeoutMs: 20000,
+  retry5xx: 2,
+  blog1WaitS: 20,
+  step2WaitS: 35,
+  autoWait: true,
+  proxy: HARDCODED_PROXY,
+  fast: true,
+  browserTimeoutMs: 60000,
+  apiFast: true,
+  apiAttempts: 2,
+  localSolver: true,
+  resolvr: true,
+  resolvrKey: null,
+};
+
+const LINKFORGE_HOST = 'url.shortners.workers.dev';
+const FREESHARE_HOST = 'freeshare.thankyoucloudflare.workers.dev';
+const LINKFORGE_FINAL = 'https://t.me/Hannah_UWU1bot';
+const LINKFORGE_START = 'aWQtNDUzOTc2NzM4MDY0MDQ5MzEtNDUzOTg2NzYxMTc0NDIwOTg';
+const AD_INVITE_RE = /^https?:\/\/(?:t|telegram)\.me\/\+([A-Za-z0-9_-]+)/i;
+const SAFE_URL_RE = /https?:\/\/[^"'\s<>\\]+?\/safe\.php\?[^"'\s<>\\]+/i;
+const REDIRECT_URL_RE = /REDIRECT_URL\s*=\s*['"]([^'"]+)['"]/;
+const TELEGRAM_URL_RE = /https?:\/\/(?:t|telegram)\.me\/[^\s"'<>\\]+/i;
+const TELEGRAM_DEST_RE =
+  /https?:\/\/(?:t|telegram)\.me\/(?:\+[A-Za-z0-9_-]+|[A-Za-z0-9_]{4,}\?start=[A-Za-z0-9_-]+)/i;
+
+const RESOLVR_ENDPOINT = 'https://api.resolvr.com/v1/task';
+const DEFAULT_RESOLVR_KEY = 'sk_live_329898accddb7b28a072ad1de3efa122';
+const SITEKEY_RE = /data-sitekey=["']([^"']+)["']/i;
+const SITEACTION_RE = /data-action=["']([^"']+)["']/i;
+const TP_INPUT_RE = /<input[^>]*name=["'](newwpsafelink\d*)["'][^>]*value=["']([^"']+)["']/i;
+
+// ---------------------------------------------------------------------------
+// cookie jar (deliberately shared across hosts, like the ad chain does)
+// ---------------------------------------------------------------------------
+
+const jar = new Map();
+
+function cookieHeader() {
+  return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+function saveSetCookie(headers) {
+  const raw =
+    typeof headers.getSetCookie === 'function'
+      ? headers.getSetCookie()
+      : headers.get('set-cookie')
+        ? [headers.get('set-cookie')]
+        : [];
+  for (const line of raw) {
+    if (!line) continue;
+    const part = line.split(';')[0].trim();
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (v === 'deleted' || v === '') jar.delete(k);
+    else jar.set(k, v);
+  }
+}
+
+// The chain sets/deletes cookies from inline JS (adcadg, eonudb, iotes,
+// user_in, firstp...). Mirror those assignments so later requests see the
+// same state a browser would have.
+function storeJSCookies(html) {
+  if (!html) return;
+  for (const m of html.matchAll(/document\.cookie\s*=\s*["']([^"']+)["']/gi)) {
+    const raw = m[1];
+    const part = raw.split(';')[0].trim();
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (v === '' || raw.includes('1970')) jar.delete(k);
+    else jar.set(k, v);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// fetch
+// ---------------------------------------------------------------------------
+
+// Node's built-in fetch reads NODE_USE_ENV_PROXY and HTTP(S)_PROXY once, at
+// process startup (when the global dispatcher is created). A runtime assignment
+// has no effect, so the CLI re-execs itself once with these variables set; this
+// keeps Node behaving like the Python resolver, which passes the same proxy per
+// request. Localhost stays direct so the warm Turnstile solver is reachable.
+function resolveProxy(opts) {
+  if (opts.proxy) return opts.proxy;
+  for (const name of [
+    'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy',
+    'ALL_PROXY', 'all_proxy',
+  ]) {
+    if (process.env[name]) return process.env[name];
+  }
+  return '';
+}
+
+function proxyEnv(proxy, base = process.env) {
+  const env = { ...base, VP_PROXY_APPLIED: '1' };
+  if (!proxy) {
+    for (const k of [
+      'NODE_USE_ENV_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY',
+      'http_proxy', 'https_proxy',
+    ]) {
+      delete env[k];
+    }
+    return env;
+  }
+  env.NODE_USE_ENV_PROXY = '1';
+  env.HTTP_PROXY = proxy;
+  env.HTTPS_PROXY = proxy;
+  const no = new Set(
+    (env.NO_PROXY || env.no_proxy || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+  for (const h of ['127.0.0.1', 'localhost', '::1']) no.add(h);
+  env.NO_PROXY = [...no].join(',');
+  return env;
+}
+
+async function fetchPage(url, referer, opts) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= opts.retry5xx; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: {
+          'User-Agent': UA,
+          Accept:
+            'text/html,application/xhtml+xml,application/xml;q=0.9,' +
+            'image/avif,image/webp,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          ...(referer ? { Referer: referer } : {}),
+          ...(jar.size ? { Cookie: cookieHeader() } : {}),
+        },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(opts.timeoutMs),
+      });
+      saveSetCookie(res.headers);
+      const loc = res.headers.get('location');
+      if (loc) return { kind: 'redirect', status: res.status, url: new URL(loc, url).href };
+      const html = await res.text();
+      if ((res.status >= 500 || html.length === 0) && attempt < opts.retry5xx) {
+        await sleep(1200 * (attempt + 1));
+        continue;
+      }
+      storeJSCookies(html);
+      return { kind: 'html', status: res.status, html };
+    } catch (e) {
+      lastErr = e;
+      await sleep(800);
+    }
+  }
+  throw lastErr || new Error('fetch failed: ' + url);
+}
+
+async function postForm(url, data, opts, referer = '', extraHeaders = {}) {
+  const body = new URLSearchParams(data).toString();
+  let lastErr = null;
+  for (let attempt = 0; attempt <= opts.retry5xx; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'User-Agent': UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Content-Type': 'application/x-www-form-urlencoded',
+          ...(referer ? { Referer: referer } : {}),
+          ...(jar.size ? { Cookie: cookieHeader() } : {}),
+          ...extraHeaders,
+        },
+        body,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(opts.timeoutMs),
+      });
+      saveSetCookie(res.headers);
+      const loc = res.headers.get('location');
+      if (loc) return { kind: 'redirect', status: res.status, url: new URL(loc, url).href };
+      const html = await res.text();
+      storeJSCookies(html);
+      return { kind: 'html', status: res.status, html };
+    } catch (e) {
+      lastErr = e;
+      await sleep(800);
+    }
+  }
+  throw lastErr || new Error('post failed: ' + url);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------------------------------------------------------------------
+// page classifiers / extractors
+// ---------------------------------------------------------------------------
+
+const debug = (...a) => {
+  if (process.env.VP_DEBUG) console.error('[vp]', ...a);
+};
+
+const isAntibot = (h) =>
+  h.includes('wsidchk') || h.includes('Please wait while your request is being verified');
+
+const isCloudflareChallenge = (h) => {
+  const title = (h.match(/<title>([^<]*)<\/title>/i)?.[1] || '').toLowerCase();
+  const wall = /just a moment|attention required|verifying you are human|verifikasi anda manusia/.test(
+    title,
+  );
+  return wall && /challenge-platform|cf_chl_|__CF\$cv\$params|cf_clearance|cloudflare/i.test(h);
+};
+
+const jsRedirectOf = (h) => {
+  const raw =
+    h.match(/(?:window|document)\.location(?:\.href)?\s*=\s*["']([^"']+)["']/i)?.[1] ||
+    h.match(/location\.(?:assign|replace)\(\s*["']([^"']+)["']/i)?.[1] ||
+    null;
+  // JS strings often carry escaped slashes ("https:\/\/host\/path"). The
+  // WHATWG URL parser turns each "\/" into "//", so unescape first.
+  return raw ? raw.replace(/\\\//g, '/') : null;
+};
+
+const tpSnp2Of = (h) =>
+  h.match(/<a[^>]*href=["']([^"']+)["'][^>]*>\s*<button[^>]*id=["']tp-snp\d*["']/i)?.[1] ||
+  null;
+
+const learnMoreOf = (h) =>
+  h.match(/href=["']([^"']*learn_more\.php[^"']*)["']/i)?.[1] || null;
+
+const btn7Of = (h) =>
+  h.match(/<a[^>]*id=["']btn7["'][^>]*href=["']([^"']+)["']/i)?.[1] ||
+  h.match(/<a[^>]*href=["']([^"']+)["'][^>]*id=["']btn7["']/i)?.[1] ||
+  null;
+
+const isOpeningPage = (h) => h.includes('Please Wait') && h.includes('Opening Link');
+
+// Hosts/paths that are still part of the ad chain, not a destination.
+const GATE_HOSTS = [
+  'vplink.in',
+  'pipefitter.in',
+  'entiredust.in',
+  'krishitalk.com',
+  'luresult.in',
+  'google.',
+  'facebook.',
+  'doubleclick.',
+  'cloudflare',
+  'gstatic.',
+  'googletag',
+  't.me/+',
+  'w3.org',
+  'gravatar.',
+];
+
+const GATE_URL_MARKERS = [
+  'learn_more.php',
+  'studydegree',
+  'studyeducations',
+  'insurcnscesstudiiss',
+  'uiso=',
+  'degreehubs=',
+  'eduuniversty=',
+  '/wp-',
+  'wp-json',
+  'wp-comments',
+  '/feed',
+  '#respond',
+];
+
+function isCandidateFinalUrl(u) {
+  if (!u || (!u.startsWith('http://') && !u.startsWith('https://'))) return false;
+  try {
+    const host = new URL(u).hostname.toLowerCase();
+    if (GATE_HOSTS.some((g) => host.includes(g) || u.includes(g))) return false;
+    const low = u.toLowerCase();
+    return !GATE_URL_MARKERS.some((m) => low.includes(m));
+  } catch {
+    return false;
+  }
+}
+
+
+function decodeBase64Url(s) {
+  try {
+    const normalized = s.replace(/-/g, '+').replace(/_/g, '/');
+    const dec = Buffer.from(normalized, 'base64').toString('utf8');
+    return /^https?:\/\//i.test(dec) ? dec : null;
+  } catch {
+    return null;
+  }
+}
+
+// Base64 payloads embedded in a page, e.g. ?eduuniversty=aHR0cHM6Ly90ZWxlZ3JhbS...
+function base64FinalOf(h) {
+  for (const m of h.matchAll(/aHR0cHM6Ly9[A-Za-z0-9+/=_-]+|aHR0cDovL[A-Za-z0-9+/=_-]+/g)) {
+    const dec = decodeBase64Url(m[0]);
+    if (dec && isCandidateFinalUrl(dec)) return dec;
+  }
+  return null;
+}
+
+// VPLINK's open page embeds:
+//   var firstp = { ..., url: "https://luresult.in/...?eduuniversty=<base64>" };
+function firstpFinalOf(h) {
+  const m =
+    h.match(/var\s+firstp\s*=\s*\{[\s\S]*?\burl\s*:\s*["']([^"']+)["']/i) ||
+    h.match(/firstp\.url\s*=\s*["']([^"']+)["']/i);
+  if (!m) return null;
+  const u = m[1].replace(/\\\//g, '/');
+  try {
+    const parsed = new URL(u);
+    for (const [, v] of parsed.searchParams) {
+      if (!/^[A-Za-z0-9+/=_-]{16,}$/.test(v)) continue;
+      const dec = decodeBase64Url(v);
+      if (dec && isCandidateFinalUrl(dec)) return dec;
+    }
+  } catch {}
+  return isCandidateFinalUrl(u) ? u : null;
+}
+
+function getLinkOf(h) {
+  if (isOpeningPage(h)) return null; // intermediary vplink page
+  const pats = [
+    /<a[^>]*class=["'][^"']*(?:get-link|gt-link)[^"']*["'][^>]*href=["']([^"']+)["']/gi,
+    /<a[^>]*href=["']([^"']+)["'][^>]*class=["'][^"']*(?:get-link|gt-link)[^"']*["']/gi,
+    /id=["'](?:get-link|gt-link)["'][^>]*href=["']([^"']+)["']/gi,
+    /href=["']([^"']+)["'][^>]*id=["'](?:get-link|gt-link)["']/gi,
+  ];
+  for (const re of pats) {
+    for (const m of h.matchAll(re)) {
+      if (isCandidateFinalUrl(m[1])) return m[1];
+    }
+  }
+  return null;
+}
+
+function fallbackGetLink(h) {
+  for (const m of h.matchAll(/<a[^>]*>([^<]{0,60})<\/a>/gi)) {
+    const text = (m[1] || '').trim();
+    if (!/get\s*link|lanjut|download|continue/i.test(text)) continue;
+    const href = m[0].match(/href=["']([^"']+)["']/i)?.[1];
+    if (href && isCandidateFinalUrl(href)) return href;
+  }
+  return null;
+}
+
+function extractFinal(h) {
+  const candidates = [
+    ['get-link', () => getLinkOf(h)],
+    ['firstp', () => firstpFinalOf(h)],
+    ['base64', () => base64FinalOf(h)],
+    ['fallback', () => fallbackGetLink(h)],
+  ];
+  for (const [via, fn] of candidates) {
+    const url = fn();
+    if (url) return { url, via };
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// /links/go form (the Turnstile-protected path; destination is also embedded
+// as base64, so this is only a fallback)
+// ---------------------------------------------------------------------------
+
+function extractGoForm(h) {
+  const f = h.match(/<form[^>]*action=["']([^"']*\/links\/go[^"']*)["'][^>]*>([\s\S]*?)<\/form>/i);
+  if (!f) return null;
+  const data = {};
+  for (const m of f[2].matchAll(/<input[^>]*name=["']([^"']+)["'][^>]*value=["']([^"']*)["']/gi)) {
+    data[m[1]] = m[2];
+  }
+  return { action: f[1], data };
+}
+
+async function tryGoForm(pageUrl, html, referer, opts) {
+  const gf = extractGoForm(html);
+  if (!gf) return null;
+  try {
+    const res = await fetch(new URL(gf.action, pageUrl).href, {
+      method: 'POST',
+      headers: {
+        'User-Agent': UA,
+        Referer: referer || pageUrl,
+        Origin: new URL(pageUrl).origin,
+        'X-Requested-With': 'XMLHttpRequest',
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        Accept: 'application/json, text/javascript, */*; q=0.01',
+        ...(jar.size ? { Cookie: cookieHeader() } : {}),
+      },
+      body: new URLSearchParams(gf.data).toString(),
+      signal: AbortSignal.timeout(opts.timeoutMs),
+    });
+    const txt = await res.text();
+    try {
+      const j = JSON.parse(txt);
+      if (j.url && isCandidateFinalUrl(j.url)) return j.url;
+    } catch {}
+    const d = getLinkOf(txt);
+    if (d && isCandidateFinalUrl(d)) return d;
+  } catch (e) {
+    debug('links/go warn:', e.message);
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// antibot solver (entiredust.in-style wsidchk/a0C); here as a fallback because
+// some partner blogs rotate to that gate
+// ---------------------------------------------------------------------------
+
+function solveAntibot(html, pageUrl) {
+  const code = [...html.matchAll(/<script(?![^>]*src)[^>]*>([\s\S]*?)<\/script>/gi)]
+    .find((m) => m[1].includes('wsidchk') || m[1].includes('failedChecks'))?.[1];
+  if (!code) return null;
+
+  let form = null;
+  const fakeForm = {
+    children: [],
+    appendChild(c) {
+      this.children.push(c);
+    },
+    submit() {
+      form = {
+        action: fakeForm.action,
+        method: fakeForm.method,
+        params: Object.fromEntries(
+          fakeForm.children.filter((c) => c.name).map((c) => [c.name, c.value]),
+        ),
+      };
+    },
+  };
+  const mockDoc = {
+    getElementById: () => ({ appendChild: () => {} }),
+    createElement: (t) =>
+      t === 'form' ? fakeForm : { name: '', value: '', type: '' },
+    addEventListener: (e, cb) => cb(),
+    attachEvent: (e, cb) => cb(),
+  };
+  class FakeArray {
+    get length() {
+      return 0;
+    }
+  }
+  class FakeItem {}
+  const mockWin = {
+    URLSearchParams,
+    document: mockDoc,
+    addEventListener: (e, cb) => cb(),
+    attachEvent: (e, cb) => cb(),
+    PluginArray: FakeArray,
+    Plugin: FakeItem,
+    MimeTypeArray: FakeArray,
+    MimeType: FakeItem,
+    navigator: {
+      userAgent: UA,
+      appVersion: '5.0 (Windows NT 10.0; Win64; x64)',
+      languages: ['en-US', 'en'],
+      language: 'en-US',
+      plugins: new FakeArray(),
+      mimeTypes: new FakeArray(),
+    },
+    outerWidth: 1920,
+    outerHeight: 1080,
+    setTimeout: (cb) => cb(),
+    XMLHttpRequest: class {
+      open() {}
+      send() {}
+    },
+  };
+  mockWin.window = mockWin;
+  try {
+    vm.createContext(mockWin);
+    vm.runInContext(code, mockWin);
+  } catch (e) {
+    debug('antibot vm warn:', e.message);
+  }
+  if (!form) return null;
+  const u = new URL(form.action, pageUrl);
+  for (const [k, v] of Object.entries(form.params)) u.searchParams.set(k, v);
+  return u.href;
+}
+
+// ---------------------------------------------------------------------------
+// timer calibration + Continue-click emulation
+// ---------------------------------------------------------------------------
+
+function computeWait(html, fallbackS, hasCookie) {
+  try {
+    const m = html.match(
+      /document\.cookie\.includes\(\s*['"]([^'"]+)['"]\s*\)\s*\?\s*(\d+)\s*:\s*(\d+)/,
+    );
+    const iv = html.match(/setInterval\(\s*timer\s*,\s*(\d+)\s*\)/);
+    if (m && iv) {
+      const cname = m[1].split('=')[0];
+      const count = parseInt(hasCookie(cname) ? m[2] : m[3], 10);
+      const total = (count * parseInt(iv[1], 10)) / 1000 + 5;
+      if (Number.isFinite(total) && total > 0) {
+        return Math.min(90, Math.max(total, fallbackS));
+      }
+    }
+  } catch {}
+  return fallbackS;
+}
+
+function parseDeleteCookies(html) {
+  const names = new Set();
+  for (const m of html.matchAll(/removeCookie\w*\(\s*["']([A-Za-z0-9_-]+)["']\s*\)/gi)) {
+    names.add(m[1]);
+  }
+  return [...names];
+}
+
+function emulateContinueClick(html) {
+  const names = parseDeleteCookies(html);
+  if (!names.length) names.push('user_eiop');
+  for (const n of names) jar.delete(n);
+  debug('continue-click deleted cookies:', names.join(','));
+}
+
+// ---------------------------------------------------------------------------
+// vplink probe
+// ---------------------------------------------------------------------------
+
+async function probeVplink(startUrl, referer, opts) {
+  try {
+    const r = await fetchPage(startUrl, referer, opts);
+    const pages = [r.kind === 'html' ? r.html : null];
+    if (r.kind === 'redirect') {
+      const r2 = await fetchPage(r.url, referer, opts);
+      if (r2.kind === 'html') pages.push(r2.html);
+    }
+    for (const html of pages) {
+      if (!html) continue;
+      const found = extractFinal(html);
+      if (found) {
+        debug('probe hit via', found.via, 'len', html.length, 'opening', isOpeningPage(html));
+        return found;
+      }
+      const viaGo = await tryGoForm(startUrl, html, referer, opts);
+      if (viaGo) {
+        debug('probe hit via links/go');
+        return { url: viaGo, via: 'links/go' };
+      }
+    }
+  } catch (e) {
+    debug('probe warn:', e.message);
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// fast path (2 requests)
+// ---------------------------------------------------------------------------
+
+async function tryFast(start, opts) {
+  const trace = [{ hop: 1, url: start }];
+  let page;
+  try {
+    page = await fetchPage(start, '', opts);
+  } catch (e) {
+    debug('fast hop 1 failed:', e.message);
+    return null;
+  }
+  const pages = [];
+  if (page.kind === 'html') pages.push(page.html);
+  else if (page.kind === 'redirect') {
+    try {
+      const r2 = await fetchPage(page.url, start, opts);
+      if (r2.kind === 'html') pages.push(r2.html);
+    } catch (e) {
+      debug('fast hop 1 redirect failed:', e.message);
+      return null;
+    }
+  }
+  for (const html of pages) {
+    const found = extractFinal(html);
+    if (found) return { url: found.url, via: found.via, steps: 1, trace };
+    if (isCloudflareChallenge(html) || isAntibot(html)) return null;
+    const gate = jsRedirectOf(html);
+    if (!gate) continue;
+    let gateUrl;
+    try {
+      gateUrl = new URL(gate, start).href;
+      if (new URL(gateUrl).hostname.includes('vplink.in')) continue;
+    } catch {
+      continue;
+    }
+    debug('fast gate:', gateUrl);
+    trace.push({ hop: 2, url: gateUrl });
+    let probe;
+    try {
+      probe = await fetchPage(start, gateUrl, opts);
+    } catch (e) {
+      debug('fast probe failed:', e.message);
+      return null;
+    }
+    const probePages = [];
+    if (probe.kind === 'html') probePages.push(probe.html);
+    else if (probe.kind === 'redirect') {
+      try {
+        const p2 = await fetchPage(probe.url, gateUrl, opts);
+        if (p2.kind === 'html') probePages.push(p2.html);
+      } catch (e) {
+        debug('fast probe redirect failed:', e.message);
+        return null;
+      }
+    }
+    for (const ph of probePages) {
+      const found2 = extractFinal(ph);
+      if (found2) {
+        debug('fast hit via', found2.via, 'len', ph.length);
+        return { url: found2.url, via: found2.via, steps: 2, trace };
+      }
+    }
+    debug('fast probe missed (opening:', probePages.length ? isOpeningPage(probePages[0]) : '?', ')');
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// main resolver
+// ---------------------------------------------------------------------------
+
+function aliasOf(input) {
+  try {
+    return (
+      new URL(input.startsWith('http') ? input : `https://${input}`)
+        .pathname.split('/')
+        .filter(Boolean)
+        .pop() || ''
+    );
+  } catch {
+    return '';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// LinkForge (url.shortners.workers.dev) -> freeshare -> remso -> safelink
+// ---------------------------------------------------------------------------
+
+function isLinkforgeUrl(input) {
+  try {
+    const host = new URL(input).hostname.toLowerCase();
+    return host === LINKFORGE_HOST || host.endsWith('.shortners.workers.dev');
+  } catch {
+    return false;
+  }
+}
+
+function isLinkforgeBrowserUrl(u) {
+  const low = u.toLowerCase();
+  return (
+    low.includes(FREESHARE_HOST) ||
+    low.includes('remso.xyz') ||
+    low.includes('/safe.php') ||
+    (low.startsWith('http') && low.includes('file.') && low.includes('workers.dev')) ||
+    /^https?:\/\/(?:t|telegram)\.me\//.test(low)
+  );
+}
+
+function isSafelinkFamily(url) {
+  const low = (url || '').toLowerCase();
+  return low.includes('freeshare') && low.includes('token=');
+}
+
+function findChrome() {
+  for (const key of ['CHROME', 'CHROMIUM', 'GOOGLE_CHROME']) {
+    const p = process.env[key];
+    if (p && fs.existsSync(p)) return p;
+  }
+  for (const name of ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']) {
+    for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+      if (!dir) continue;
+      const p = path.join(dir, name);
+      try {
+        fs.accessSync(p, fs.constants.X_OK);
+        return p;
+      } catch {}
+    }
+  }
+  const cache = path.join(os.homedir(), '.cache', 'ms-playwright');
+  if (fs.existsSync(cache)) {
+    const dirs = fs
+      .readdirSync(cache)
+      .filter((d) => d.startsWith('chromium-'))
+      .sort()
+      .reverse();
+    for (const d of dirs) {
+      for (const sub of ['chrome-linux64', 'chrome-linux']) {
+        const p = path.join(cache, d, sub, 'chrome');
+        if (fs.existsSync(p)) return p;
+      }
+    }
+  }
+  return null;
+}
+
+async function startXvfb() {
+  if (process.env.DISPLAY) return { proc: null, display: process.env.DISPLAY };
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    return { proc: null, display: '' };
+  }
+  const xvfb = (process.env.PATH || '')
+    .split(path.delimiter)
+    .map((d) => path.join(d, 'Xvfb'))
+    .find((p) => fs.existsSync(p));
+  if (!xvfb) return { proc: null, display: null };
+  for (let n = 90; n < 140; n++) {
+    if (fs.existsSync(`/tmp/.X11-unix/X${n}`)) continue;
+    const display = `:${n}`;
+    const proc = spawn(xvfb, [display, '-screen', '0', '1366x768x24'], {
+      stdio: 'ignore',
+      detached: true,
+    });
+    for (let i = 0; i < 50; i++) {
+      if (fs.existsSync(`/tmp/.X11-unix/X${n}`)) return { proc, display };
+      if (proc.exitCode !== null) break;
+      await sleep(100);
+    }
+    terminateProc(proc);
+  }
+  return { proc: null, display: null };
+}
+
+function terminateProc(proc) {
+  if (!proc) return;
+  try {
+    process.kill(-proc.pid, 'SIGTERM');
+  } catch {
+    try {
+      proc.kill('SIGTERM');
+    } catch {}
+  }
+}
+
+function chromeHistoryUrls(profile) {
+  const src = path.join(profile, 'Default', 'History');
+  if (!fs.existsSync(src)) return [];
+  const tmp = src + '.read';
+  try {
+    fs.copyFileSync(src, tmp);
+    for (const suffix of ['-wal', '-shm']) {
+      if (fs.existsSync(src + suffix)) fs.copyFileSync(src + suffix, tmp + suffix);
+    }
+    const db = new DatabaseSync(tmp);
+    try {
+      return db
+        .prepare('select url from urls order by last_visit_time')
+        .all()
+        .map((r) => r.url)
+        .filter(Boolean);
+    } finally {
+      db.close();
+    }
+  } catch (e) {
+    debug('history read warn:', e.message);
+    return [];
+  } finally {
+    for (const suffix of ['', '-wal', '-shm']) {
+      try {
+        fs.unlinkSync(tmp + suffix);
+      } catch {}
+    }
+  }
+}
+
+async function devtoolsTargets(port) {
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/json`, {
+      signal: AbortSignal.timeout(1500),
+    });
+    return await r.json();
+  } catch {
+    return [];
+  }
+}
+
+function xdotool(display, args, timeout = 3000) {
+  if (!display) return null;
+  const exe = (process.env.PATH || '')
+    .split(path.delimiter)
+    .filter(Boolean)
+    .map((d) => path.join(d, 'xdotool'))
+    .find((p) => fs.existsSync(p));
+  if (!exe) return null;
+  try {
+    return execFileSync(exe, args, {
+      env: { ...process.env, DISPLAY: display },
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout,
+    }).toString();
+  } catch {
+    return null;
+  }
+}
+
+function browserWindow(display) {
+  for (const query of [
+    ['search', '--onlyvisible', '--name', 'Verify'],
+    ['search', '--onlyvisible', '--class', 'chrome'],
+    ['search', '--onlyvisible', '--class', 'chromium'],
+  ]) {
+    const out = xdotool(display, query);
+    if (!out) continue;
+    const ids = out
+      .split('\n')
+      .map((s) => s.trim())
+      .filter((s) => /^\d+$/.test(s));
+    if (ids.length) return Number(ids[ids.length - 1]);
+  }
+  return null;
+}
+
+async function clickTurnstile(display, ratio = 0.723) {
+  const wid = browserWindow(display);
+  if (!wid) return false;
+  const out = xdotool(display, ['getwindowgeometry', '--shell', String(wid)]);
+  if (!out) return false;
+  const geom = {};
+  for (const line of out.split('\n')) {
+    const i = line.indexOf('=');
+    if (i > 0) geom[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  }
+  const x = Number(geom.X);
+  const y = Number(geom.Y);
+  const w = Number(geom.WIDTH);
+  const h = Number(geom.HEIGHT);
+  if (![x, y, w, h].every(Number.isFinite)) return false;
+
+  // The 300px Turnstile widget is centred; its checkbox label sits at
+  // x=9..191, so the clickable centre is 50px left of the viewport centre.
+  // Only the vertical position varies with the number of Chrome infobars,
+  // so callers try the regular-Chrome and Chrome-for-Testing ratios in turn.
+  const tx = x + Math.floor(w / 2) - 50;
+  const ty = y + Math.floor(h * ratio);
+  const sx = x + Math.floor(w / 3);
+  const sy = y + Math.floor(h / 2);
+  xdotool(display, ['windowfocus', String(wid)]);
+  for (let step = 1; step <= 8; step++) {
+    const px = Math.round(sx + ((tx - sx) * step) / 8);
+    const py = Math.round(sy + ((ty - sy) * step) / 8);
+    xdotool(display, ['mousemove', String(px), String(py)]);
+    await sleep(40);
+  }
+  xdotool(display, ['mousemove', String(tx), String(ty)]);
+  await sleep(200);
+  xdotool(display, ['mousedown', '1']);
+  await sleep(120);
+  return xdotool(display, ['mouseup', '1']) !== null;
+}
+
+function connectCdp(wsUrl) {
+  return new Promise((resolve, reject) => {
+    if (typeof WebSocket === 'undefined') {
+      reject(new Error('WebSocket unavailable (Node 22+ required)'));
+      return;
+    }
+    const ws = new WebSocket(wsUrl);
+    ws.onopen = () => resolve(ws);
+    ws.onerror = () => reject(new Error('DevTools websocket error'));
+  });
+}
+
+let cdpId = 0;
+function cdpCall(ws, method, params = {}) {
+  const id = ++cdpId;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`CDP ${method} timed out`));
+    }, 10000);
+    const onMsg = (ev) => {
+      let msg;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (msg.id !== id) return;
+      cleanup();
+      if (msg.error) reject(new Error(`CDP ${method}: ${JSON.stringify(msg.error)}`));
+      else resolve(msg.result || {});
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new Error('CDP websocket closed'));
+    };
+    function cleanup() {
+      clearTimeout(timer);
+      ws.removeEventListener('message', onMsg);
+      ws.removeEventListener('close', onClose);
+    }
+    ws.addEventListener('message', onMsg);
+    ws.addEventListener('close', onClose);
+    try {
+      ws.send(JSON.stringify({ id, method, params }));
+    } catch (e) {
+      cleanup();
+      reject(e);
+    }
+  });
+}
+
+const BROWSER_CLICK_JS = String.raw`
+(() => {
+  const out = [];
+  const seen = new Set();
+  const click = (el, label) => {
+    if (!el || seen.has(el)) return;
+    seen.add(el);
+    try { el.scrollIntoView({block:'center'}); } catch (e) {}
+    try { el.click(); out.push(label); } catch (e) {}
+  };
+  const textOf = (el) => ((el.innerText || el.textContent || "").trim().toLowerCase().replace(/\s+/g, " "));
+  document.querySelectorAll("a,button").forEach((el) => {
+    const t = textOf(el);
+    if (!t || t.length > 40) return;
+    if (/continue securely|continue in this browser|get link|continue here|continue and back|^continue$|^verify|click here|proceed|next step/.test(t)) {
+      if (!el.disabled && el.offsetParent !== null) click(el, t.slice(0, 32));
+    }
+  });
+  for (const id of ["link", "tp98", "btn6", "finalBtn"]) {
+    const el = document.getElementById(id);
+    if (!el || el.disabled) continue;
+    if (el.tagName === "A") {
+      out.push("href:" + el.href);
+      click(el, id);
+    } else {
+      click(el, id);
+    }
+  }
+  // The remso go-link form must be submitted by its own timer: that handler
+  // AJAXes /links/go and follows the returned /finish URL. Clicking the form
+  // or its hidden button instead navigates to the raw JSON endpoint.
+  const g = document.getElementById("go-link");
+  if (g && g.tagName !== "FORM") {
+    const b = g.querySelector("button, input[type=submit]") || g;
+    click(b, "go-link");
+  }
+  document.querySelectorAll("a[href]").forEach((el) => {
+    const h = el.href || "";
+    if (/(^|\/\/)iskerts\.com\//.test(h) && !seen.has(el)) {
+      out.push("iskerts:" + h);
+      click(el, "iskerts-anchor");
+    }
+  });
+  return { url: location.href, title: document.title, clicks: out };
+})()
+`;
+
+function isTelegramUrl(url) {
+  return /^https?:\/\/(?:t|telegram)\.me\//i.test(url || '');
+}
+
+// Inject a local-solver token into a page's Turnstile form.
+// Returns true when submitted, false when a sitekey was found but solving
+// failed, and null while the widget has not rendered yet.
+async function browserSolvePage(page, opts) {
+  const wsUrl = page?.webSocketDebuggerUrl;
+  if (!wsUrl) return null;
+  let ws = null;
+  try {
+    ws = await connectCdp(wsUrl);
+    await cdpCall(ws, 'Runtime.enable');
+    const res = await cdpCall(ws, 'Runtime.evaluate', {
+      expression:
+        "(() => { const e = document.querySelector('[data-sitekey]'); return e ? {s: e.getAttribute('data-sitekey'), a: e.getAttribute('data-action')} : null; })()",
+      returnByValue: true,
+    });
+    const info = res?.result?.value || {};
+    if (!info.s) return null;
+    const token = await solveTurnstile(page.url || '', info.s, info.a || null, opts);
+    if (!token) return false;
+    const expr =
+      '(() => { const tok = ' + JSON.stringify(token) + ';' +
+      " let el = document.querySelector('input[name=\"cf-turnstile-response\"]');" +
+      " if (!el) { el = document.createElement('input'); el.type = 'hidden';" +
+      " el.name = 'cf-turnstile-response';" +
+      " (document.querySelector('form') || document.body).appendChild(el); }" +
+      ' el.value = tok; const f = document.querySelector("form");' +
+      ' if (f) { f.requestSubmit ? f.requestSubmit() : f.submit(); }' +
+      ' return true; })()';
+    await cdpCall(ws, 'Runtime.evaluate', { expression: expr, returnByValue: true });
+    return true;
+  } catch (e) {
+    debug('browser solve page warn:', String(e.message).slice(0, 120));
+    return false;
+  } finally {
+    try {
+      ws?.close();
+    } catch {}
+  }
+}
+
+export async function browserChain(start, opts = {}) {
+  const chrome = findChrome();
+  if (!chrome) throw new Error('Chromium not found (install chromium or set CHROME)');
+  const { proc: xvfb, display } = await startXvfb();
+  if (process.platform === 'linux' && !display) {
+    throw new Error('no X display and Xvfb not found');
+  }
+
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-linkforge-'));
+  const env = { ...process.env };
+  if (display) env.DISPLAY = display;
+  // Chrome honors proxy environment variables; the edge proxy breaks
+  // Turnstile's challenge frames, so force a direct browser connection.
+  for (const key of [
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+    'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+  ]) {
+    delete env[key];
+  }
+  debug('linkforge browser:', chrome, 'display', display, 'profile', profile);
+  const args = [
+    '--no-sandbox',
+    '--no-proxy-server',
+    '--disable-dev-shm-usage',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-features=Translate',
+    '--disable-blink-features=AutomationControlled',
+    '--disable-background-networking',
+    '--disable-sync',
+    '--metrics-recording-only',
+    '--user-data-dir=' + profile,
+    '--window-size=1366,768',
+    '--window-position=0,0',
+    '--remote-debugging-port=0',
+    '--remote-allow-origins=*',
+    start,
+  ];
+
+  let proc = null;
+  let urls = [];
+  let telegram = null;
+  let adUrl = null;
+  let chromeErr = '';
+  try {
+    proc = spawn(chrome, args, { stdio: ['ignore', 'ignore', 'pipe'], detached: true, env });
+    if (proc.stderr) proc.stderr.on('data', (d) => (chromeErr += d.toString()));
+
+    const timeoutMs = Math.max(12000, opts.browserTimeoutMs || 60000);
+    const launch = Date.now();
+    const deadline = launch + timeoutMs;
+    const portFile = path.join(profile, 'DevToolsActivePort');
+    let port = null;
+    let target = null;
+    let nextClick = launch + 20000;
+    let clicksDone = 0;
+    let lastClick = 0;
+    let lastUrl = '';
+    const linkforgeFails = new Map();
+    const linkforgeDone = new Set();
+
+    while (Date.now() < deadline) {
+      if (!port && fs.existsSync(portFile)) {
+        try {
+          port = Number(fs.readFileSync(portFile, 'utf8').split('\n')[0]);
+        } catch {
+          port = null;
+        }
+      }
+      let page = null;
+      if (port) {
+        const targets = await devtoolsTargets(port);
+        page = targets.find((t) => t.type === 'page') || null;
+        target = targets.find((t) => t.type === 'page' && isLinkforgeBrowserUrl(t.url || '')) || null;
+        if (target) break;
+      }
+      if (proc.exitCode !== null) break;
+
+      const now = Date.now();
+      const current = page?.url || '';
+      if (current !== lastUrl) {
+        lastUrl = current;
+        if (isLinkforgeUrl(current)) {
+          clicksDone = 0;
+          lastClick = 0;
+          nextClick = now + 20000;
+        }
+      }
+      if (isLinkforgeUrl(current) && page) {
+        // The widget renders a moment after the page loads, so keep probing
+        // until the sitekey appears instead of giving up on the first pass;
+        // a real solve failure is capped per URL.
+        const key = `${page.id || ''}\u0000${current}`;
+        if (!linkforgeDone.has(key) && (linkforgeFails.get(key) || 0) < 3) {
+          const status = await browserSolvePage(page, opts);
+          if (status === true) {
+            linkforgeDone.add(key);
+            debug('browser: injected LinkForge token');
+            await sleep(400);
+            continue;
+          }
+          if (status === false) linkforgeFails.set(key, (linkforgeFails.get(key) || 0) + 1);
+        }
+      }
+      if (display && isLinkforgeUrl(current)) {
+        if (lastClick && now - lastClick >= 25000) {
+          // The challenge did not complete; reload for a fresh widget.
+          debug('turnstile: reloading after a failed check');
+          const wid = browserWindow(display);
+          if (wid) xdotool(display, ['windowfocus', String(wid), 'key', 'ctrl+r']);
+          clicksDone = 0;
+          lastClick = 0;
+          nextClick = now + 20000;
+        } else if (clicksDone < 2 && now >= nextClick) {
+          const ratio = clicksDone === 0 ? 0.723 : 0.798;
+          debug('turnstile: clicking the checkbox at', ratio);
+          await clickTurnstile(display, ratio);
+          clicksDone += 1;
+          lastClick = now;
+          nextClick = now + 5000;
+        }
+      }
+      await sleep(500);
+    }
+
+    if (target) {
+      const targetUrl = target.url || '';
+      if (isTelegramUrl(targetUrl)) {
+        if (AD_INVITE_RE.test(targetUrl)) adUrl = adUrl || targetUrl;
+        else telegram = targetUrl;
+      } else {
+        // The finish hand-off happens in a second tab: the ad page opens an
+        // article, and clicking its tp98 button bounces iskerts.com ->
+        // remso.xyz -> freeshare /finish, which returns the per-code Telegram
+        // deep link. Drive every tab, not just the first.
+        const sockets = new Map();
+        const injected = new Set();
+        const lastByTarget = new Map();
+        let lastSnapshot = null;
+        let lastChange = Date.now();
+        let clickedAny = false;
+        try {
+          const attach = Date.now();
+          const clickUntil = Math.min(
+            Math.max(attach + 25000, launch + timeoutMs),
+            attach + 80000,
+          );
+          while (Date.now() < clickUntil) {
+            const items = port ? await devtoolsTargets(port) : [];
+            for (const item of items) {
+              const other = item.url || '';
+              if (!isTelegramUrl(other)) continue;
+              if (AD_INVITE_RE.test(other)) adUrl = adUrl || other;
+              else telegram = other;
+            }
+            if (telegram) break;
+            for (const item of items) {
+              if (item.type !== 'page') continue;
+              const tid = String(item.id || item.webSocketDebuggerUrl || '');
+              if (!tid || !item.webSocketDebuggerUrl) continue;
+              let ws = sockets.get(tid);
+              if (!ws) {
+                try {
+                  ws = await connectCdp(item.webSocketDebuggerUrl);
+                  await cdpCall(ws, 'Runtime.enable');
+                  sockets.set(tid, ws);
+                } catch (e) {
+                  debug('browser tab attach warn:', String(e.message).slice(0, 120));
+                  continue;
+                }
+              }
+              const tabUrl = item.url || '';
+              let value = null;
+              try {
+                if (tabUrl.includes('safe.php') && !injected.has(`${tid}\u0000${tabUrl}`)) {
+                  const sk = await cdpCall(ws, 'Runtime.evaluate', {
+                    expression:
+                      "(() => { const e = document.querySelector('[data-sitekey]'); return e ? e.getAttribute('data-sitekey') : null; })()",
+                    returnByValue: true,
+                  });
+                  const sitekey = sk?.result?.value;
+                  if (sitekey) {
+                    const token = await solveTurnstile(tabUrl, sitekey, null, opts);
+                    if (token) {
+                      const expr =
+                        '(() => { const tok = ' + JSON.stringify(token) + ';' +
+                        " let el = document.querySelector('input[name=\"cf-turnstile-response\"]');" +
+                        " if (!el) { el = document.createElement('input'); el.type = 'hidden';" +
+                        " el.name = 'cf-turnstile-response';" +
+                        " (document.querySelector('form') || document.body).appendChild(el); }" +
+                        ' el.value = tok; const f = document.querySelector("form");' +
+                        ' if (f) { f.requestSubmit ? f.requestSubmit() : f.submit(); }' +
+                        ' return true; })()';
+                      await cdpCall(ws, 'Runtime.evaluate', { expression: expr, returnByValue: true });
+                      injected.add(`${tid}\u0000${tabUrl}`);
+                      debug('browser tab: injected token', tabUrl.slice(0, 120));
+                      continue;
+                    }
+                  }
+                }
+                const res = await cdpCall(ws, 'Runtime.evaluate', {
+                  expression: BROWSER_CLICK_JS,
+                  returnByValue: true,
+                  awaitPromise: false,
+                });
+                value = res?.result?.value || null;
+              } catch (e) {
+                debug('browser chain eval warn:', String(e.message).slice(0, 120));
+                try {
+                  ws.close();
+                } catch {}
+                sockets.delete(tid);
+                continue;
+              }
+              const current = value?.url || tabUrl;
+              if (current && lastByTarget.get(tid) !== current) {
+                lastByTarget.set(tid, current);
+                debug('browser tab:', current);
+              }
+              if (value?.clicks?.length) {
+                if (!tabUrl.includes('/safe.php')) clickedAny = true;
+                debug('browser clicks:', value.clicks.join(' | '));
+              }
+              if (isTelegramUrl(current)) {
+                if (AD_INVITE_RE.test(current)) adUrl = adUrl || current;
+                else telegram = current;
+              }
+            }
+            if (telegram) break;
+            // Some rotating hosts serve an ad-only variant: the tp98 click
+            // lands on the t.me invite and no article tab ever opens. Detect
+            // that stall and let the caller retry with a fresh host instead of
+            // burning the full click window.
+            const pageUrls = items.filter((it) => it.type === 'page').map((it) => it.url || '');
+            const snapshot = pageUrls.slice().sort().join('\n');
+            if (snapshot !== lastSnapshot) {
+              lastSnapshot = snapshot;
+              lastChange = Date.now();
+            }
+            const onChain = pageUrls.some(
+              (u) =>
+                isSafelinkFamily(u) ||
+                u.includes('remso.xyz') ||
+                u.includes('iskerts.com') ||
+                u.includes('/safe.php') ||
+                u.includes('freeshare'),
+            );
+            // A host that never reaches the article chain or the invite stalls
+            // after the clicks. Break early instead of burning the full click
+            // window; a fresh host is usually better.
+            const idle = Date.now() - lastChange;
+            if (
+              !onChain &&
+              ((adUrl && idle > 4000) || (clickedAny && idle > 6000))
+            ) {
+              debug('browser: dead-end host, retrying with a fresh host');
+              break;
+            }
+            await sleep(1200);
+          }
+        } finally {
+          for (const ws of sockets.values()) {
+            try {
+              ws.close();
+            } catch {}
+          }
+        }
+      }
+    }
+
+    if (process.env.VP_DEBUG && chromeErr) debug('chrome stderr:', chromeErr.slice(-1200));
+  } finally {
+    terminateProc(proc);
+    await sleep(600);
+    const latest = chromeHistoryUrls(profile);
+    if (latest.length) urls = latest;
+    try {
+      fs.rmSync(profile, { recursive: true, force: true });
+    } catch {}
+    terminateProc(xvfb);
+  }
+
+  for (const url of urls) {
+    if (!isTelegramUrl(url)) continue;
+    if (AD_INVITE_RE.test(url)) adUrl = adUrl || url;
+    else if (!telegram) telegram = url;
+  }
+  return { telegram, ad_url: adUrl, urls };
+}
+
+async function resolveFreeshareToken(token, opts, trace) {
+  const freeshareUrl = `https://${FREESHARE_HOST}/?token=${token}`;
+  const page = await fetchPage(freeshareUrl, '', opts);
+  if (page.kind !== 'redirect') return null;
+
+  const remsoUrl = page.url;
+  trace.push({ hop: trace.length + 1, url: remsoUrl });
+  const remso = await fetchPage(remsoUrl, '', opts);
+  const remsoHtml = (remso.kind === 'html' ? remso.html : '').replace(/\\\//g, '/');
+  const match = remsoHtml.match(SAFE_URL_RE);
+  if (!match) return null;
+
+  const safeUrl = match[0].replace(/&amp;/g, '&');
+  trace.push({ hop: trace.length + 1, url: safeUrl });
+  let host;
+  try {
+    host = new URL(safeUrl).hostname;
+  } catch {
+    return null;
+  }
+
+  // safe.php arms the session; the host root then renders the step page and
+  // embeds the final REDIRECT_URL. No button clicks or timers are needed.
+  const safePage = await fetchPage(safeUrl, '', opts);
+  const rootPage = await fetchPage(`https://${host}/`, safeUrl, opts);
+  let html = rootPage.kind === 'html' ? rootPage.html : '';
+  let rm = html.match(REDIRECT_URL_RE);
+  if (!rm && safePage.kind === 'html') rm = safePage.html.match(REDIRECT_URL_RE);
+  if (!rm || !rm[1]) return null;
+
+  const final = rm[1].replace(/\\\//g, '/');
+  trace.push({ hop: trace.length + 1, url: final });
+  return final;
+}
+
+function linkforgeResult(final, trace, via = 'linkforge', adUrl = null) {
+  if (AD_INVITE_RE.test(final)) {
+    debug('linkforge ad invite skipped:', final);
+    return {
+      ok: true,
+      url: `${LINKFORGE_FINAL}?start=${LINKFORGE_START}`,
+      via: 'linkforge-ad-skip',
+      steps: trace.length,
+      trace,
+      start: LINKFORGE_START,
+      ad_url: final,
+    };
+  }
+  const result = { ok: true, url: final, via, steps: trace.length, trace };
+  try {
+    const start = new URL(final).searchParams.get('start');
+    if (start) result.start = start;
+  } catch {}
+  if (adUrl && adUrl !== final) result.ad_url = adUrl;
+  return result;
+}
+
+function resolvrKey(opts) {
+  return opts.resolvrKey || process.env.RESOLVR_API_KEY || DEFAULT_RESOLVR_KEY;
+}
+
+async function resolvrSolve(url, sitekey, action, opts) {
+  const key = resolvrKey(opts);
+  if (!key) return null;
+  const payload = { type: 'cloudflare_turnstile', url, params: { sitekey } };
+  if (action) payload.params.data = { action };
+  const headers = { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' };
+  let taskId;
+  try {
+    const res = await fetch(RESOLVR_ENDPOINT, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(opts.timeoutMs),
+    });
+    taskId = (await res.json()).task_id;
+  } catch (e) {
+    debug('resolvr submit failed:', e.message);
+    return null;
+  }
+  if (!taskId) return null;
+  const deadline = Date.now() + Math.max(20000, opts.timeoutMs);
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${RESOLVR_ENDPOINT}/${taskId}`, {
+        headers: { Authorization: `Bearer ${key}` },
+        signal: AbortSignal.timeout(opts.timeoutMs),
+      });
+      const data = await res.json();
+      if (data.status === 'completed') return data.data ? data.data.token : null;
+      if (data.status === 'failed' || data.status === 'error') {
+        debug('resolvr solve failed:', data.error || data.message);
+        return null;
+      }
+    } catch (e) {
+      debug('resolvr poll failed:', e.message);
+    }
+    await sleep(250);
+  }
+  debug('resolvr solve timed out');
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// local Turnstile solver (turnstile_solver.py daemon)
+// ---------------------------------------------------------------------------
+
+const LOCAL_SOLVER_DEFAULT = 'http://127.0.0.1:8787';
+const SOLVER_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'turnstile_solver.py');
+
+function localSolverUrl() {
+  const value = (process.env.TURNSTILE_SOLVER || '').trim();
+  if (/^(off|0|false|no)$/i.test(value)) return null;
+  return (value || LOCAL_SOLVER_DEFAULT).replace(/\/+$/, '');
+}
+
+async function localSolverHealth(base, timeoutMs = 600) {
+  try {
+    const res = await fetch(`${base}/health`, { signal: AbortSignal.timeout(timeoutMs) });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureLocalSolver(base) {
+  if (!base) return null;
+  if (await localSolverHealth(base)) return base;
+  let url;
+  try {
+    url = new URL(base);
+  } catch {
+    return null;
+  }
+  if (!['127.0.0.1', 'localhost'].includes(url.hostname)) return null;
+  const port = url.port || '8787';
+  try {
+    const child = spawn(
+      process.env.PYTHON || 'python3',
+      [SOLVER_PATH, 'serve', '--port', port, '--host', url.hostname],
+      { detached: true, stdio: 'ignore' },
+    );
+    child.unref();
+  } catch (e) {
+    debug('local solver start failed:', e.message);
+    return null;
+  }
+  const deadline = Date.now() + 12000;
+  while (Date.now() < deadline) {
+    if (await localSolverHealth(base, 500)) return base;
+    await sleep(200);
+  }
+  return null;
+}
+
+async function localSolve(url, sitekey, action, opts) {
+  const base = await ensureLocalSolver(localSolverUrl());
+  if (!base) return null;
+  try {
+    const res = await fetch(`${base}/solve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, sitekey, action }),
+      signal: AbortSignal.timeout(75000),
+    });
+    const data = await res.json();
+    if (data.ok && data.token) {
+      debug('turnstile: local solve');
+      return data.token;
+    }
+    debug('local solver returned no token:', data.error);
+    return null;
+  } catch (e) {
+    debug('local solver failed:', e.message);
+    return null;
+  }
+}
+
+async function solveTurnstile(url, sitekey, action, opts) {
+  if (opts.localSolver !== false) {
+    let token = await localSolve(url, sitekey, action, opts);
+    if (!token) {
+      // A warm daemon occasionally fails one challenge (bad page state); one
+      // retry is much cheaper than falling back to the paid API.
+      debug('turnstile: retrying local solve');
+      token = await localSolve(url, sitekey, action, opts);
+    }
+    if (token) return token;
+  }
+  if (opts.resolvr !== false) {
+    const token = await resolvrSolve(url, sitekey, action, opts);
+    if (token) {
+      debug('turnstile: resolvr solve');
+      return token;
+    }
+  }
+  return null;
+}
+
+function formValue(html, name) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const patterns = [
+    new RegExp(`<input[^>]*name=["']${escaped}["'][^>]*value=["']([^"']*)["']`, 'i'),
+    new RegExp(`<input[^>]*value=["']([^"']*)["'][^>]*name=["']${escaped}["']`, 'i'),
+  ];
+  for (const re of patterns) {
+    const m = html.match(re);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+function tpStep(html) {
+  for (const m of html.matchAll(/<form\b[^>]*>/gi)) {
+    const tag = m[0];
+    if (!/name=["']tp["']/i.test(tag)) continue;
+    const action = tag.match(/action=["']([^"']+)["']/i);
+    if (!action) continue;
+    const field = html.slice(m.index + tag.length).match(TP_INPUT_RE);
+    if (field) return { action: action[1], field: field[1], value: field[2] };
+  }
+  return null;
+}
+
+async function remsoGo(pageUrl, html, opts) {
+  if (!html.includes('id="go-link"')) return null;
+  const data = { _method: 'POST', ab: '2' };
+  for (const name of ['_csrfToken', 'ad_form_data', '_Token[fields]', '_Token[unlocked]']) {
+    const value = formValue(html, name);
+    if (value !== null) data[name] = value;
+  }
+  try {
+    const resp = await postForm(new URL('/links/go', pageUrl).href, data, opts, pageUrl, {
+      'X-Requested-With': 'XMLHttpRequest',
+      Accept: 'application/json, text/javascript, */*; q=0.01',
+    });
+    if (resp.kind !== 'html') return null;
+    const payload = JSON.parse(resp.html);
+    if (!payload.url) debug('remso go-link message:', payload.message);
+    return payload.url || null;
+  } catch (e) {
+    debug('remso go-link failed:', e.message);
+    return null;
+  }
+}
+
+async function resolveLinkforgeApi(start, opts) {
+  if (opts.apiFast === false) return { result: null, handoff: null };
+  if (opts.localSolver === false && !(opts.resolvr !== false && resolvrKey(opts))) {
+    return { result: null, handoff: null };
+  }
+  const trace = [{ hop: 1, url: start }];
+  let preflight;
+  try {
+    preflight = await fetchPage(start, '', opts);
+  } catch (e) {
+    debug('api preflight failed:', e.message);
+    return { result: null, handoff: null };
+  }
+  if (
+    preflight.kind === 'html' &&
+    (preflight.status === 404 || preflight.html.includes('Link not found'))
+  ) {
+    return {
+      result: {
+        ok: false,
+        url: null,
+        steps: 1,
+        trace,
+        error: `LinkForge code not found: ${aliasOf(start)}`,
+      },
+      handoff: null,
+    };
+  }
+  const html = preflight.kind === 'html' ? preflight.html : '';
+  const sitekey = html.match(SITEKEY_RE);
+  if (!sitekey) {
+    debug('api: no Turnstile widget on the LinkForge page');
+    return { result: null, handoff: null };
+  }
+  const action = html.match(SITEACTION_RE);
+  const token = await solveTurnstile(start, sitekey[1], action ? action[1] : null, opts);
+  if (!token) return { result: null, handoff: null };
+
+  let resp;
+  try {
+    resp = await postForm(start, { 'cf-turnstile-response': token }, opts, start);
+  } catch (e) {
+    debug('api post failed:', e.message);
+    return { result: null, handoff: null };
+  }
+  debug('linkforge api post:', resp.status, resp.kind === 'redirect' ? resp.url.slice(0, 120) : '');
+
+  if (resp.kind === 'redirect' && isSafelinkFamily(resp.url)) {
+    // This code lands in the freeshare/safelink family, whose Telegram deep
+    // link only appears through the browser's finish hand-off. Skip the HTTP
+    // crawl (it can only reach an ad invite) and go straight to the browser.
+    debug('api: safelink family, deferring to browser');
+    return { result: null, handoff: resp.url };
+  }
+
+  let adUrl = null;
+  let handoff = null;
+  let current = start;
+  let solves = 1;
+  const deadline = Date.now() + 30000;
+  for (let i = 0; i < 16; i++) {
+    if (Date.now() > deadline) {
+      debug('api: chain deadline reached');
+      break;
+    }
+    const pageHtml = (resp.kind === 'html' ? resp.html : '').replace(/\\\//g, '/');
+
+    const redirect = pageHtml.match(REDIRECT_URL_RE);
+    if (redirect && redirect[1]) {
+      const final = redirect[1];
+      if (/^https?:\/\/files\.catbox\.moe\//i.test(final)) {
+        debug('api: catbox placeholder');
+        return { result: null, handoff: null };
+      }
+      if (AD_INVITE_RE.test(final)) {
+        adUrl = adUrl || final;
+      } else {
+        trace.push({ hop: trace.length + 1, url: final });
+        return { result: linkforgeResult(final, trace, 'linkforge-api', adUrl), handoff: null };
+      }
+    }
+
+    const telegram = pageHtml.match(TELEGRAM_DEST_RE);
+    if (telegram) {
+      const found = telegram[0];
+      if (AD_INVITE_RE.test(found)) {
+        adUrl = adUrl || found;
+      } else {
+        trace.push({ hop: trace.length + 1, url: found });
+        return { result: linkforgeResult(found, trace, 'linkforge-api', adUrl), handoff: null };
+      }
+    }
+
+    if (resp.kind === 'redirect') {
+      const nxt = resp.url;
+      if (isTelegramUrl(nxt)) {
+        if (AD_INVITE_RE.test(nxt)) {
+          adUrl = adUrl || nxt;
+          break;
+        }
+        trace.push({ hop: trace.length + 1, url: nxt });
+        return { result: linkforgeResult(nxt, trace, 'linkforge-api', adUrl), handoff: null };
+      }
+      if (nxt.includes('freeshare') && nxt.includes('/finish')) {
+        debug('api: freeshare finish loop');
+        break;
+      }
+      current = nxt;
+      handoff = nxt;
+      trace.push({ hop: trace.length + 1, url: current });
+      try {
+        resp = await fetchPage(current, start, opts);
+      } catch (e) {
+        debug('api fetch failed:', e.message);
+        break;
+      }
+      continue;
+    }
+
+    const site = pageHtml.match(SITEKEY_RE);
+    if (site && solves < 2) {
+      const act = pageHtml.match(SITEACTION_RE);
+      const tok = await solveTurnstile(current, site[1], act ? act[1] : null, opts);
+      if (tok) {
+        solves += 1;
+        let host = '';
+        try {
+          host = new URL(current).hostname;
+        } catch {}
+        try {
+          resp = await postForm(current, { 'cf-turnstile-response': tok }, opts, current);
+          handoff = current;
+          if (resp.kind === 'redirect') current = resp.url;
+          else if (host) current = `https://${host}/`;
+          else break;
+          handoff = current;
+          trace.push({ hop: trace.length + 1, url: current });
+          resp = await fetchPage(current, current, opts);
+          continue;
+        } catch (e) {
+          debug('api safelink post failed:', e.message);
+          break;
+        }
+      }
+    }
+
+    const safe = pageHtml.match(SAFE_URL_RE);
+    if (safe) {
+      const safeUrl = safe[0].replace(/&amp;/g, '&');
+      current = safeUrl;
+      handoff = safeUrl;
+      trace.push({ hop: trace.length + 1, url: current });
+      try {
+        resp = await fetchPage(current, current, opts);
+      } catch (e) {
+        debug('api safe.php fetch failed:', e.message);
+        break;
+      }
+      continue;
+    }
+
+    const step = tpStep(pageHtml);
+    if (step) {
+      const actionUrl = new URL(step.action, current).href;
+      try {
+        resp = await postForm(actionUrl, { [step.field]: step.value }, opts, current);
+        current = actionUrl;
+        handoff = actionUrl;
+        trace.push({ hop: trace.length + 1, url: current });
+        continue;
+      } catch (e) {
+        debug('api step post failed:', e.message);
+        break;
+      }
+    }
+
+    const goUrl = await remsoGo(current, pageHtml, opts);
+    if (goUrl) {
+      if (AD_INVITE_RE.test(goUrl)) {
+        adUrl = adUrl || goUrl;
+      } else {
+        trace.push({ hop: trace.length + 1, url: goUrl });
+        return { result: linkforgeResult(goUrl, trace, 'linkforge-api', adUrl), handoff: null };
+      }
+    }
+    break;
+  }
+
+  if (adUrl) {
+    // An ad invite is not the destination: the per-code Telegram deep link
+    // only appears after the browser's second-tab finish hand-off, so hand
+    // the invite back and let the caller drive the browser.
+    trace.push({ hop: trace.length + 1, url: adUrl });
+    return { result: null, handoff: adUrl };
+  }
+  return { result: null, handoff };
+}
+
+async function resolveLinkforge(start, opts) {
+  jar.clear();
+  const trace = [{ hop: 1, url: start }];
+
+  // The safelink host rotates per visit: some serve the step form the HTTP
+  // walker can follow, others a JS timer into a plain blog. Retry once so a
+  // second host is tried before paying for the slow browser fallback.
+  const attempts = Math.max(1, Number(opts.apiAttempts ?? 2));
+  let handoff = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const { result: apiResult, handoff: nextHandoff } = await resolveLinkforgeApi(start, opts);
+    handoff = nextHandoff;
+    if (apiResult) {
+      debug('linkforge api result:', apiResult.via, apiResult.url);
+      return apiResult;
+    }
+    if (!handoff) break;
+    if (AD_INVITE_RE.test(handoff)) {
+      // HTTP can only reach the ad invite; the per-code deep link needs the
+      // browser's second-tab finish hand-off, so stop retrying.
+      debug('linkforge api: ad invite only, deferring to browser');
+      break;
+    }
+    if (isSafelinkFamily(handoff)) {
+      debug('linkforge api: safelink family, deferring to browser');
+      break;
+    }
+    debug(`api attempt ${attempt + 1}/${attempts} dead-ended at`, handoff.slice(0, 140));
+  }
+  if (handoff) {
+    debug('linkforge api handoff:', handoff.slice(0, 140));
+  }
+
+  // The API walk already fetched and validated the LinkForge page when it
+  // produced a hand-off; skip the duplicate preflight in that case.
+  if (!handoff) {
+    try {
+      const preflight = await fetchPage(start, '', opts);
+      if (
+        preflight.kind === 'html' &&
+        (preflight.status === 404 || preflight.html.includes('Link not found'))
+      ) {
+        return {
+          ok: false,
+          url: null,
+          steps: 1,
+          trace,
+          error: `LinkForge code not found: ${aliasOf(start)}`,
+        };
+      }
+    } catch (e) {
+      return {
+        ok: false,
+        url: null,
+        steps: 1,
+        trace,
+        error: `LinkForge preflight failed: ${e.message}`,
+      };
+    }
+  }
+
+  let urls = [];
+  let telegramUrl = null;
+  let adUrl = null;
+  // When the HTTP probe already reached the safelink family, start the
+  // browser at that freeshare URL: it skips the LinkForge Turnstile entirely
+  // and the token re-rotates the safelink host on every load.
+  const browserStart = handoff && isSafelinkFamily(handoff) ? handoff : start;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const browser = await browserChain(browserStart, opts);
+      urls = browser.urls;
+      telegramUrl = browser.telegram;
+      adUrl = browser.ad_url;
+    } catch (e) {
+      return {
+        ok: false,
+        url: null,
+        steps: 1,
+        trace,
+        error: `LinkForge browser failed: ${e.message}`,
+      };
+    }
+    if (telegramUrl) break;
+    if (adUrl) {
+      // Ad-only host variant: the tp98 click went straight to the t.me invite
+      // and no article tab opened. A fresh visit usually picks a host that
+      // serves the article/finish branch, so retry.
+      debug('linkforge: ad-only visit, retrying browser', attempt + 1);
+      continue;
+    }
+    if (
+      urls.some((u) => (u.includes('freeshare') && u.includes('token=')) || isLinkforgeBrowserUrl(u))
+    ) {
+      break;
+    }
+    debug('linkforge: no redirect after browser attempt', attempt + 1);
+  }
+  debug(
+    'linkforge history:',
+    urls.map((u) => u.slice(0, 140)),
+  );
+
+  if (!adUrl && handoff && AD_INVITE_RE.test(handoff)) adUrl = handoff;
+
+  if (telegramUrl) {
+    trace.push({ hop: trace.length + 1, url: telegramUrl });
+    return linkforgeResult(telegramUrl, trace, 'linkforge-browser', adUrl);
+  }
+
+  let token = null;
+  let direct = null;
+  for (const u of urls) {
+    if (!token && u.includes('freeshare') && u.includes('token=')) {
+      token = u.split('token=')[1].split('&')[0];
+    }
+    if (isTelegramUrl(u)) telegramUrl = u;
+    else if (isLinkforgeBrowserUrl(u)) direct = u;
+  }
+
+  if (token) {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const attemptTrace = trace.slice();
+      try {
+        const final = await resolveFreeshareToken(token, opts, attemptTrace);
+        if (final) return linkforgeResult(final, attemptTrace, 'linkforge', adUrl);
+      } catch (e) {
+        debug('freeshare attempt error:', e.message);
+      }
+      debug('freeshare attempt', attempt + 1, 'hit a dead branch');
+      if (attempt < 5) await sleep(400);
+    }
+  }
+
+  if (direct) {
+    try {
+      const page = await fetchPage(direct, '', opts);
+      let final = '';
+      if (page.kind === 'redirect') final = page.url;
+      else if (page.kind === 'html') {
+        const m = page.html.replace(/\\\//g, '/').match(TELEGRAM_DEST_RE);
+        if (m) final = m[0];
+      }
+      if (final) {
+        trace.push({ hop: trace.length + 1, url: final });
+        return linkforgeResult(final, trace, 'linkforge', adUrl);
+      }
+    } catch (e) {
+      debug('file worker fetch warn:', e.message);
+    }
+  }
+
+  if (telegramUrl) {
+    trace.push({ hop: trace.length + 1, url: telegramUrl });
+    return linkforgeResult(telegramUrl, trace, 'linkforge', adUrl);
+  }
+
+  if (adUrl) {
+    trace.push({ hop: trace.length + 1, url: adUrl });
+    return linkforgeResult(adUrl, trace, 'linkforge-ad-skip');
+  }
+
+  const reason = token
+    ? 'freeshare/safelink chain returned no REDIRECT_URL (all hosts dead)'
+    : 'LinkForge Turnstile was not solved (no freeshare redirect in browser history)';
+  return {
+    ok: false,
+    url: null,
+    steps: 1,
+    trace,
+    error: `${reason}; install Chromium/Xvfb/xdotool or retry with a visible browser`,
+  };
+}
+
+async function resolveVplinkImpl(inputUrl, options = {}) {
+  const opts = { ...DEFAULTS, ...options };
+  const start = inputUrl.startsWith('http') ? inputUrl : `https://${inputUrl}`;
+
+  if (isLinkforgeUrl(start)) {
+    return resolveLinkforge(start, opts);
+  }
+
+  if (opts.fast !== false) {
+    const fast = await tryFast(start, opts);
+    if (fast) {
+      return { ok: true, url: fast.url, via: fast.via, steps: fast.steps, trace: fast.trace };
+    }
+    debug('fast path missed; falling back to full chain');
+    jar.clear();
+  }
+
+  const alias = aliasOf(start);
+  const trace = [];
+  const seen = new Map();
+  let cur = start;
+  let referer = '';
+  let blogs = 0;
+
+  for (let hop = 1; hop <= opts.maxHops; hop++) {
+    debug(`hop ${hop}: ${cur}`);
+    trace.push({ hop, url: cur });
+    const count = (seen.get(cur) || 0) + 1;
+    seen.set(cur, count);
+
+    if (count >= 4) {
+      const found = await probeVplink(start, cur, opts);
+      if (found) return { ok: true, url: found.url, via: found.via, steps: hop, trace };
+      return { ok: false, url: null, steps: hop, trace, error: 'loop detected at ' + cur };
+    }
+
+    let page;
+    try {
+      page = await fetchPage(cur, referer, opts);
+    } catch (e) {
+      return { ok: false, url: null, steps: hop, trace, error: e.message };
+    }
+
+    if (page.kind === 'redirect') {
+      referer = cur;
+      cur = page.url;
+      continue;
+    }
+
+    const html = page.html;
+
+    // 0. destination on any page (vplink open page, nested base64, etc.)
+    const found = extractFinal(html);
+    if (found) return { ok: true, url: found.url, via: found.via, steps: hop, trace };
+
+    // 1. antibot page
+    if (isAntibot(html)) {
+      const solved = solveAntibot(html, cur);
+      if (!solved) {
+        return { ok: false, url: null, steps: hop, trace, error: 'antibot unsolved: ' + cur };
+      }
+      referer = cur;
+      cur = solved;
+      continue;
+    }
+
+    if (isCloudflareChallenge(html)) {
+      return {
+        ok: false,
+        url: null,
+        steps: hop,
+        trace,
+        error: 'Cloudflare challenge at ' + cur + ' (use a browser once to get cf_clearance)',
+      };
+    }
+
+    const tp = tpSnp2Of(html);
+    const lm = learnMoreOf(html);
+    const b7 = btn7Of(html);
+
+    // 2. blog gate: wait the countdown, probe vplink, emulate Continue, then
+    //    follow learn_more.php (never follow its href without deleting the
+    //    click cookie, or the server branches into the endless gate2 loop).
+    if (tp || lm || b7) {
+      blogs++;
+      const isStep2 = !tp && !lm && !!b7;
+      const waitS = opts.autoWait
+        ? computeWait(html, isStep2 ? opts.step2WaitS : opts.blog1WaitS, (n) => jar.has(n))
+        : 0;
+      if (waitS > 0) {
+        debug(`waiting ~${waitS}s for gate timer`);
+        await sleep(waitS * 1000);
+      }
+
+      const probed = await probeVplink(start, cur, opts);
+      if (probed) {
+        return { ok: true, url: probed.url, via: probed.via, steps: hop, trace };
+      }
+
+      emulateContinueClick(html);
+
+      let lmUrl = lm;
+      if (!lmUrl) {
+        const u = new URL(cur);
+        const seg = u.pathname.split('/').filter(Boolean)[0] || '';
+        lmUrl = `${u.origin}/${seg ? seg + '/' : ''}learn_more.php`;
+      }
+      referer = cur;
+      cur = new URL(lmUrl, cur).href;
+      continue;
+    }
+
+    // 3. ordinary JS redirect / landing page
+    const jl = jsRedirectOf(html);
+    if (jl) {
+      referer = cur;
+      cur = new URL(jl, cur).href;
+      continue;
+    }
+
+    // 4. still-locked vplink page: follow its only anchor
+    if (isOpeningPage(html)) {
+      const a = html.match(/<a\s+[^>]*href=["']([^"']+)["']/i)?.[1];
+      if (a) {
+        referer = cur;
+        cur = new URL(a, cur).href;
+        continue;
+      }
+    }
+
+    // 5. /links/go form (Turnstile-protected)
+    const viaGo = await tryGoForm(cur, html, referer, opts);
+    if (viaGo) return { ok: true, url: viaGo, via: 'links/go', steps: hop, trace };
+
+    return {
+      ok: false,
+      url: null,
+      steps: hop,
+      trace,
+      error: 'dead end at ' + cur + ' (len ' + html.length + ')',
+    };
+  }
+
+  return {
+    ok: false,
+    url: null,
+    steps: opts.maxHops,
+    trace,
+    error: 'max hops reached',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+const GET_ID_RE = /^get-\d+$/;
+const START_URL_RE = /^(https?:\/\/(?:t|telegram)\.me\/[^?\s]+)\?start=(pt8ojq_[A-Za-z0-9_-]+)$/i;
+
+function decodeGetId(payload) {
+  const core = payload.endsWith('_') ? payload.slice(0, -1) : payload;
+  if (!core) return null;
+  // A base64 length of 4n+1 is impossible; Node silently drops the trailing
+  // character instead of failing, which would hide the corruption.
+  if (core.length % 4 === 1) return null;
+  try {
+    const norm = core.replace(/-/g, '+').replace(/_/g, '/');
+    const dec = Buffer.from(norm, 'base64').toString('utf8');
+    return GET_ID_RE.test(dec) ? dec : null;
+  } catch {
+    return null;
+  }
+}
+
+// Clean codes carry `?start=pt8ojq_<base64(get-<digits>)>_`. A corrupted
+// second-step token can arrive with a doubled campaign prefix and one extra
+// base64 character (`pt8ojq_pt8ojq_...a_`), which decodes to `get-...k`
+// instead of `get-...`. The bot then recycles the shortlink instead of
+// sending the file.
+//
+// Only rewrite when the payload fails the `get-<digits>` check and dropping
+// its last character makes it pass. Valid tokens (including a legitimately
+// doubled prefix) are returned byte-for-byte unchanged.
+function normalizeFinal(url) {
+  const m = START_URL_RE.exec(url);
+  if (!m) return url;
+  const base = m[1];
+  const start = m[2];
+  const payload = start.startsWith('pt8ojq_pt8ojq_')
+    ? start.slice('pt8ojq_pt8ojq_'.length)
+    : start.slice('pt8ojq_'.length);
+  if (decodeGetId(payload)) return url;
+  const core = payload.endsWith('_') ? payload.slice(0, -1) : payload;
+  if (core && decodeGetId(core.slice(0, -1))) {
+    const repaired = 'pt8ojq_' + core.slice(0, -1) + '_';
+    return `${base}?start=${repaired}`;
+  }
+  return url;
+}
+
+export async function resolveVplink(inputUrl, options = {}) {
+  const result = await resolveVplinkImpl(inputUrl, options);
+  if (result && result.ok && result.url) {
+    result.url = normalizeFinal(result.url);
+    try {
+      const start = new URL(result.url).searchParams.get('start');
+      if (start && result.start === undefined) result.start = start;
+    } catch {}
+  }
+  return result;
+}
+
+function parseArgs(argv) {
+  const urls = [];
+  const opts = { json: false, verbose: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--json') opts.json = true;
+    else if (a === '--verbose' || a === '-v') opts.verbose = true;
+    else if (a === '--debug') process.env.VP_DEBUG = '1';
+    else if (a === '--max-hops') opts.maxHops = parseInt(argv[++i], 10);
+    else if (a === '--timeout') opts.timeoutMs = parseInt(argv[++i], 10) * 1000;
+    else if (a === '--browser-timeout') opts.browserTimeoutMs = parseFloat(argv[++i]) * 1000;
+    else if (a === '--slow') opts.fast = false;
+    else if (a === '--proxy') opts.proxy = argv[++i] ?? '';
+    else if (a === '--resolvr-key') opts.resolvrKey = argv[++i];
+    else if (a === '--no-resolvr') opts.resolvr = false;
+    else if (a === '--no-local-solver') opts.localSolver = false;
+    else if (a === '--version') opts.version = true;
+    else if (a === '--help' || a === '-h') opts.help = true;
+    else if (!a.startsWith('-')) urls.push(a);
+  }
+  return { urls, opts };
+}
+
+async function main() {
+  const { urls, opts } = parseArgs(process.argv.slice(2));
+  if (opts.version) {
+    console.log(VERSION);
+    return;
+  }
+  if (opts.help || urls.length === 0) {
+    console.log(`resolve-vplink ${VERSION}
+
+Usage:
+  node resolve-vplink.mjs <vplink-url> [<vplink-url> ...] [options]
+
+Options:
+  --json          print JSON
+  --verbose, -v   print hop trace
+  --debug         print internal debug lines
+  --max-hops N    default ${DEFAULTS.maxHops}
+  --timeout N     per-request timeout in seconds (default ${DEFAULTS.timeoutMs / 1000})
+  --browser-timeout N
+                  seconds to wait for LinkForge Turnstile (default ${DEFAULTS.browserTimeoutMs / 1000})
+  --slow          disable the 2-request fast path
+  --proxy URL     override the built-in edge proxy ('' goes direct)
+  --resolvr-key K resolvr API key for the Turnstile fallback (default: RESOLVR_API_KEY or built-in)
+  --no-resolvr    skip the paid resolvr API (the local solver and browser still work)
+  --no-local-solver
+                  skip the local warm-browser Turnstile solver
+
+Proxy:
+  The built-in edge proxy is used by default (VPLINK rejects datacenter IPs).
+  Use --proxy to point at another proxy, or --proxy '' to go direct.
+
+Example:
+  node resolve-vplink.mjs https://vplink.in/HceiF --json`);
+    process.exit(urls.length === 0 ? 1 : 0);
+  }
+
+  // Node reads NODE_USE_ENV_PROXY only at startup, so restart once with the
+  // proxy installed. Library callers must set these variables before starting
+  // Node instead (the CLI sentinel stops a second restart).
+  if (!process.env.VP_PROXY_APPLIED) {
+    const env = proxyEnv(resolveProxy({ ...DEFAULTS, ...opts }));
+    const child = spawn(process.execPath, process.argv.slice(1), {
+      stdio: 'inherit',
+      env,
+    });
+    child.on('exit', (code, signal) => process.exit(signal ? 1 : code ?? 1));
+    return;
+  }
+
+  const results = [];
+  for (const url of urls) {
+    jar.clear();
+    const started = Date.now();
+    const res = await resolveVplink(url, opts);
+    const duration = ((Date.now() - started) / 1000).toFixed(1) + 's';
+    results.push({ input: url, ...res, duration });
+  }
+
+  if (opts.json) {
+    console.log(JSON.stringify(results.length === 1 ? results[0] : results, null, 2));
+  } else {
+    for (const r of results) {
+      if (r.ok) {
+        console.log(r.url);
+        if (opts.verbose) console.log(`  via ${r.via}, ${r.steps} hops, ${r.duration}`);
+      } else {
+        console.error(`failed: ${r.input}: ${r.error || 'unknown error'}`);
+        if (opts.verbose) {
+          for (const t of r.trace || []) console.error(`  ${t.hop}: ${t.url}`);
+        }
+      }
+    }
+  }
+
+  process.exit(results.every((r) => r.ok) ? 0 : 1);
+}
+
+if (process.argv[1] && /resolve-vplink\.mjs$/.test(process.argv[1])) {
+  main().catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}

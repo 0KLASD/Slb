@@ -1,0 +1,252 @@
+# vplink.in resolver
+
+Resolves a VPLINK "safelink" such as `https://vplink.in/HceiF` to its real
+destination — in the observed case a Telegram bot deep link.
+
+## Fast path (default)
+
+Two HTTP requests, typically 2–5 seconds:
+
+1. `GET https://vplink.in/<code>` — establishes the session (`AppSession` /
+   `ref<code>` cookies); its JS redirect also discloses the partner gate URL,
+   e.g. `pipefitter.in/studyinsurances/studyeducations/?...`.
+2. `GET https://vplink.in/<code>` again with `Referer: <gate URL>` — VPLINK
+   immediately serves its "link almost ready" page, which embeds:
+
+   ```js
+   var firstp = {
+       url: "https://luresult.in/universitiestudy/?eduuniversty=<base64>"
+   };
+   ```
+
+   `<base64>` decodes to the real destination:
+
+   ```
+   https://telegram.me/Sukuna_12_bot?start=BQADAQADwhcAAlK6uERC4xnzlTuF2RYE
+   ```
+
+The article, its 30s+ countdown, `learn_more.php`, and the Cloudflare/Turnstile
+protected `/links/go` endpoint are all unnecessary. The article timer is
+client-side ad exposure only; the open page appears immediately after the two
+requests above.
+
+Boundary conditions (tested):
+
+- Fresh session without the first vplink hit → still the "Please Wait" page.
+- Second hit without the gate `Referer` → still the "Please Wait" page.
+- So both the initial hit and the gate URL as `Referer` are required.
+
+### onrender.com links
+
+`https://<app>.onrender.com/s/<id>` 302s to an ad safelink (e.g.
+`arolinks.com`), whose open page embeds the onrender app's own `/g/<id>` URL.
+`/g/<id>` is the real destination endpoint and answers with a direct 302:
+
+```
+GET https://proliliy123.onrender.com/g/d396bf689f7280c6
+→ 302 https://t.me/Waguri_Sensai_Bot?start=vtd396bf689f7280c6
+```
+
+It needs no cookies or prior visit; unknown ids return a 200 "Link expired"
+page. `resolve_vplink.py` rewrites `/s/<id>` to `/g/<id>`, so these resolve
+in one request (~2–3s) without touching the ad chain.
+
+### LinkForge links
+
+`https://url.shortners.workers.dev/<code>` (LinkForge) hides the target behind
+a Cloudflare Turnstile. The resolution chain is:
+
+```
+url.shortners.workers.dev/<code>     Turnstile "Verify you are human"
+  └─ freeshare.thankyoucloudflare.workers.dev/?token=...
+       └─ remso.xyz/<code>  (or safe.php on a rotating host)
+            └─ "Get Link" / safelink step pages
+                 └─ https://telegram.me/<bot>?start=<payload>
+```
+
+Turnstile is solved by a **local warm-browser solver** (default), then the paid
+**resolvr API**, then a full browser session. The local solver
+(`turnstile_solver.py`) keeps one stealth Chromium warm and solves the widget
+in ~2s for free; the resolver POSTs the token and walks the rest of the chain
+over plain HTTP — follow the hand-off, solve the safelink widget the same way,
+then read the step page's `REDIRECT_URL` or submit its `tpForm`. Direct codes
+resolve in ~5–9s. Codes that land in the freeshare/safelink family cannot be
+finished over HTTP, so the walk hands off to the browser as soon as it sees that
+redirect instead of crawling to a dead-end ad invite; the browser starts at the
+freeshare URL (skipping a second LinkForge solve) and those codes finish in
+~15–25s. A host that serves an ad-only or stalled variant is detected and
+retried with a fresh host.
+
+If the local solver is unavailable, the resolver uses the **resolvr API**
+(`cloudflare_turnstile`, ~1.5s on a residential IP, $0.001/solve). The built-in
+key can be overridden with `RESOLVR_API_KEY` or `--resolvr-key`;
+`--no-local-solver` skips the local solver and `--no-resolvr` skips the API
+(`TURNSTILE_SOLVER=off` disables the local solver too).
+
+If both fast paths are disabled or fail, the resolver falls back to a real
+Chromium. Chrome sets `navigator.webdriver = true` whenever it is started with
+`--remote-debugging-port`. Turnstile detects that and either leaves the widget
+stuck on "Checking your Browser…" or fails the check with "Verification
+failed" (`Error: 600010`). The resolver launches Chromium with
+`--disable-blink-features=AutomationControlled`, which keeps
+`navigator.webdriver` false even with the debug port open, so the challenge can
+auto-pass and CDP can be attached immediately. In practice it passes in
+~10–25s without interaction. If it does not, the resolver clicks the Turnstile
+checkbox through a real X11 event (`xdotool`) after 20s and reloads/retries if
+the widget errors. The LinkForge verify page and the safelink `safe.php` page
+also accept a local-solver token injected over CDP, which usually skips the
+click entirely. Once past verification, it drives **every** tab over CDP: the
+ad page opens an article tab whose `tp98` button bounces `iskerts.com` →
+`remso.xyz`, the remso timer submits `#go-link` itself, and the resulting
+`freeshare/finish?t=...` redirect yields the per-code Telegram deep link. Some
+codes also redirect straight to a `file.*.workers.dev/?start=...` hand-off URL
+before Telegram; both routes are captured.
+
+The final answer is the bot deep link, including its start payload:
+
+```
+https://telegram.me/Hannah_UWU1bot?start=aWQtNDUz...
+```
+
+JSON output also exposes the payload as `start`. When a visit is served the
+rotating ad invite instead, the resolver returns the campaign's fixed bot deep
+link (with `start`) and keeps the skipped invite in `ad_url`. Safelink
+`t.me/+...` invites are always skipped: they point at a "Big Billion Sale"
+group, not the promised content. A per-code `Hannah_UWU1bot?start=...` link
+reached through the browser's finish hand-off is returned as-is; the fixed
+campaign link is only the last-resort fallback when no finish branch exists.
+
+Local solver requirements on headless Linux: `pip install patchright`, a
+Chromium binary (set `CHROME=/path/to/chrome`, or one from
+`~/.cache/ms-playwright` is detected), and `Xvfb` (started automatically when
+`DISPLAY` is unset). `xdotool` is optional and only used for the click fallback
+if the widget does not auto-pass. The resolvr API path needs none of these.
+
+The resolver starts the solver daemon on demand and reuses it across runs. Run
+it yourself for lower first-call latency:
+
+```bash
+python3 turnstile_solver.py serve            # 127.0.0.1:8787, exits after 15 idle min
+python3 turnstile_solver.py status           # health + solve count
+python3 turnstile_solver.py solve --url https://url.shortners.workers.dev/<code> \
+    --sitekey 0x4AAAAAAE_2pzs-c85pWRiu --action redirect   # print one token
+```
+
+`TURNSTILE_SOLVER=http://127.0.0.1:9000` points the resolvers at another
+instance; `TURNSTILE_SOLVER=off` disables it. The browser is launched with
+`--no-proxy-server` (an HTTP proxy breaks Turnstile's challenge frames); only
+the plain HTTP requests use the proxy. The
+`--disable-blink-features=AutomationControlled` launch flag is required:
+without it `navigator.webdriver` is true and Turnstile refuses the challenge.
+If the challenge still fails, the IP is likely flagged; retry later or use a
+residential network. Tokens are single-use: the solver aborts the page's own
+token POST so the resolver's POST is the one that consumes it.
+
+## Browser chain (slow fallback)
+
+```
+vplink.in/<code>                     "Please Wait.. Opening Link"
+  └─ JS redirect ──> partner blog    e.g. pipefitter.in/studyinsurances/studyeducations/?...
+       └─ JS redirect ──> article    rotating WordPress article with countdown + "Continue"
+            └─ learn_more.php        branches on the user_eiop cookie
+                 └─ second gate/article
+                      └─ vplink "open" page with firstp → base64 destination
+```
+
+If the fast path ever misses, the resolver falls back to this chain (waits the
+page's own countdown, emulates the Continue click that deletes `user_eiop`).
+`--slow` forces it. The fallback takes roughly 40–80 seconds; the fast path
+does not.
+
+`/links/go` is not used: the same destination is already present as base64 in
+`firstp`, so no captcha is ever solved.
+
+The `firstp` target is the site's real per-code destination, not a decoy. Some
+codes point at an anti-bypass bot whose own greeting says "bypass detected";
+that message comes from the bot, and the URL is still the correct answer for the
+code.
+
+Second-step links (the bot's own "download" button) normally carry
+`start=pt8ojq_<base64(get-<digits>)>_`. A corrupted token can arrive with the
+campaign prefix doubled and one extra base64 character
+(`start=pt8ojq_pt8ojq_<id>a_`), which decodes to `get-<digits>k`; the bot then
+recycles the shortlink instead of sending the file. The resolver only rewrites
+that case: it collapses the doubled prefix and drops the one extra character
+when, and only when, that turns the payload into a valid `get-<digits>` id.
+Clean tokens are returned byte-for-byte unchanged.
+
+Direct access from a datacenter IP shows "VPN Detected". Use the provided
+bringyour.com proxy.
+
+## Usage (Node)
+
+Requires Node 24+ (native `fetch` with `NODE_USE_ENV_PROXY`). No dependencies.
+The same edge proxy as the Python resolver is built in, so no environment
+variables are needed:
+
+```bash
+node resolve-vplink.mjs https://vplink.in/HceiF
+```
+
+Use `--proxy 'https://host:7143'` for a different proxy, or `--proxy ''` to go
+direct. (Node reads its proxy at startup, so the CLI restarts itself once with
+the variables installed; library callers should set `NODE_USE_ENV_PROXY=1` and
+`HTTPS_PROXY` before starting Node.)
+
+Human output:
+
+```
+https://telegram.me/Sukuna_12_bot?start=BQADAQADwhcAAlK6uERC4xnzlTuF2RYE
+```
+
+JSON (`--json`) includes `input`, `ok`, `url`, `via`, `steps`, `duration`, the
+hop `trace`, and `start` when the destination carries a Telegram start payload.
+
+Options: `--json`, `--verbose`, `--debug`, `--max-hops N`,
+`--timeout SECONDS`, `--proxy URL`, `--slow`, `--browser-timeout SECONDS`,
+`--resolvr-key KEY`, `--no-local-solver`, `--no-resolvr`.
+
+## Usage (Python)
+
+`resolve_vplink.py` is the same resolver in Python. It needs `requests`
+(`pip install requests`). The edge proxy is built in; `--proxy URL` overrides
+it. Run it with no arguments to get a prompt:
+
+```bash
+python3 resolve_vplink.py
+# vplink URL: https://vplink.in/HceiF
+```
+
+Or pass the URL directly:
+
+```bash
+python3 resolve_vplink.py https://vplink.in/HceiF
+```
+
+Same options: `--json`, `--verbose`, `--debug`, `--max-hops N`,
+`--timeout SECONDS`, `--proxy URL`, `--slow`, `--browser-timeout SECONDS`,
+`--resolvr-key KEY`, `--no-local-solver`, `--no-resolvr`.
+
+## Library use
+
+```js
+import { resolveVplink } from './resolve-vplink.mjs';
+
+const res = await resolveVplink('https://vplink.in/HceiF', { maxHops: 60 });
+if (res.ok) console.log(res.url, res.via, res.start);
+```
+
+```python
+from resolve_vplink import resolve_vplink
+
+res = resolve_vplink('https://vplink.in/HceiF', {'max_hops': 60})
+if res['ok']:
+    print(res['url'], res['via'], res.get('start'))
+```
+
+Note: each resolver keeps a single cross-host cookie jar, matching the ad
+chain's behavior. Both versions have the edge proxy built in (override with
+`--proxy`); the Node CLI installs it by restarting once, because Node reads
+`NODE_USE_ENV_PROXY` at startup. The Python port does not include the JS-VM
+antibot solver for the rare `entiredust.in` route; it exits with a clear error
+there. The main vplink/pipefitter chain is fully supported by both.
