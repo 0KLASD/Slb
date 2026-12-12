@@ -122,11 +122,14 @@ Chromium binary (set `CHROME=/path/to/chrome`, or one from
 `DISPLAY` is unset). `xdotool` is optional and only used for the click fallback
 if the widget does not auto-pass. The resolvr API path needs none of these.
 
-The resolver starts the solver daemon on demand and reuses it across runs. Run
-it yourself for lower first-call latency:
+The resolver starts the solver daemon on demand and reuses it across runs. After
+15 idle minutes the daemon closes its browser and its listener, so the port is
+free and the next run starts a fresh daemon; `/health` reports `ok:false` while
+it retires, so a half-dead daemon is never treated as usable. Run it yourself
+for lower first-call latency:
 
 ```bash
-python3 turnstile_solver.py serve            # 127.0.0.1:8787, exits after 15 idle min
+python3 turnstile_solver.py serve            # 127.0.0.1:8787, retires after 15 idle min
 python3 turnstile_solver.py status           # health + solve count
 python3 turnstile_solver.py solve --url https://url.shortners.workers.dev/<code> \
     --sitekey 0x4AAAAAAE_2pzs-c85pWRiu --action redirect   # print one token

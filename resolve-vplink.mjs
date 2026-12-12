@@ -52,7 +52,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.5.6';
+const VERSION = '1.5.7';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -1472,7 +1472,13 @@ function localSolverUrl() {
 async function localSolverHealth(base, timeoutMs = 600) {
   try {
     const res = await fetch(`${base}/health`, { signal: AbortSignal.timeout(timeoutMs) });
-    return res.ok;
+    if (!res.ok) return false;
+    try {
+      const data = await res.json();
+      return data.ok !== false;
+    } catch {
+      return true;
+    }
   } catch {
     return false;
   }

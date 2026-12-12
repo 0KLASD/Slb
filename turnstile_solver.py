@@ -364,19 +364,40 @@ class SolverService:
         self.ready = threading.Event()
         self.error = None
         self.solver = None
+        self.on_stop = None
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self):
         self.thread.start()
 
+    def _retire(self):
+        """Close the browser, mark the service unhealthy, stop the listener."""
+        try:
+            if self.solver:
+                self.solver.close()
+        except Exception:
+            pass
+        self.solver = None
+        # The browser is gone, so this daemon can no longer answer /solve.
+        # Mark it unhealthy and shut the listener down instead of lingering as
+        # a zombie that reports ready:true and stalls every later request.
+        self.error = self.error or "idle shutdown"
+        self.ready.clear()
+        if self.on_stop:
+            try:
+                self.on_stop()
+            except Exception:
+                pass
+
     def _run(self):
         try:
-            self.solver = LocalSolver(timeout=self.timeout)
-            self.solver.start()
+            solver = LocalSolver(timeout=self.timeout)
+            solver.start()
         except Exception as e:
             self.error = str(e)
-            self.ready.set()
+            self._retire()
             return
+        self.solver = solver
         self.ready.set()
         while True:
             try:
@@ -393,14 +414,13 @@ class SolverService:
             except Exception as e:
                 job.result = {"ok": False, "error": str(e)}
             job.done.set()
-        try:
-            self.solver.close()
-        except Exception:
-            pass
+        self._retire()
 
     def submit(self, url, sitekey=None, action=None, timeout=None):
         if self.error:
             return {"ok": False, "error": self.error}
+        if not self.thread.is_alive():
+            return {"ok": False, "error": "solver worker stopped"}
         self.last_request = time.time()
         job = _Job(url, sitekey, action, timeout or self.timeout)
         self.jobs.put(job)
@@ -409,12 +429,13 @@ class SolverService:
         return job.result or {"ok": False, "error": "no result"}
 
     def status(self):
+        started = bool(self.solver and self.solver.started_at)
         return {
             "ok": self.error is None,
-            "ready": self.ready.is_set(),
+            "ready": self.ready.is_set() and self.error is None,
             "error": self.error,
             "solves": self.solver.solves if self.solver else 0,
-            "uptime": round(time.time() - self.solver.started_at, 1) if self.solver else 0,
+            "uptime": round(time.time() - self.solver.started_at, 1) if started else 0,
         }
 
     def stop(self):
@@ -472,6 +493,9 @@ def serve(args):
     service.start()
     server = ThreadingHTTPServer((args.host, args.port), _handler(service))
     server.daemon_threads = True
+    # When the worker retires the idle browser it also stops the listener, so
+    # the port is free for ensure_running() to start a fresh daemon.
+    service.on_stop = server.shutdown
     print(json.dumps({"ok": True, "listening": f"http://{args.host}:{args.port}"}), flush=True)
     try:
         server.serve_forever(poll_interval=0.5)
@@ -496,7 +520,13 @@ def solver_url() -> str | None:
 def _health(base: str, timeout: float = 0.6) -> bool:
     try:
         with urllib.request.urlopen(f"{base}/health", timeout=timeout) as resp:
-            return resp.status == 200
+            if resp.status != 200:
+                return False
+            try:
+                data = json.loads(resp.read() or b"{}")
+            except Exception:
+                return True
+            return bool(data.get("ok", True))
     except Exception:
         return False
 
