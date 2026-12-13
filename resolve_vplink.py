@@ -78,7 +78,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.5.9"
+VERSION = "1.6.0"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -638,27 +638,54 @@ ONRENDER_RE = re.compile(
 
 
 def _try_onrender(start: str, opts: dict):
-    """Resolve *.onrender.com/s/<id> via its /g/<id> destination endpoint.
+    """Resolve *.onrender.com/{s,g}/<id> via the share page then /g/<id>.
 
-    /s/<id> just funnels through an ad safelink (arolinks etc.), while
-    /g/<id> answers with a direct 302 to the final destination (e.g. t.me)
-    and needs no cookies or prior visit. Unknown ids return a 200
-    "Link expired" page.
+    /s/<id> sets a per-link cookie and says whether the id is still alive;
+    /g/<id> answers with a direct 302 to the final destination (e.g. a t.me
+    bot deep link). Visiting /s/ first means /g/ is hit with the same cookie
+    a browser would send, and a dead id is reported as expired instead of
+    handing out a bot link that only trolls.
     """
     m = ONRENDER_RE.match(start)
     if not m:
         return None
     host, code = m.group(2), m.group(3)
+    s_url = f"https://{host}/s/{code}"
     g_url = f"https://{host}/g/{code}"
-    trace = [{"hop": 1, "url": g_url}]
+    trace = [{"hop": 1, "url": s_url}]
     try:
-        page = fetch_page(g_url, "", opts)
+        s_page = fetch_page(s_url, "", opts)
     except Exception as e:
-        debug("onrender fast failed:", str(e))
+        debug("onrender /s failed:", str(e))
+        return None
+    if s_page["kind"] == "html":
+        expired = expired_share_page(s_page.get("html") or "")
+        if expired:
+            return {
+                "expired": True,
+                "error": f"share link expired at {s_url}: {expired}",
+                "trace": trace,
+            }
+        debug("onrender /s miss (status", s_page.get("status"), ")")
+        return None
+    # /s/ is a redirect into the ad chain; keep its cookie and go to /g/.
+    trace.append({"hop": 2, "url": g_url})
+    try:
+        page = fetch_page(g_url, s_url, opts)
+    except Exception as e:
+        debug("onrender /g failed:", str(e))
         return None
     if page["kind"] == "redirect" and is_candidate_final_url(page["url"]):
         debug("onrender /g hit:", page["url"])
-        return {"url": page["url"], "via": "onrender-g", "steps": 1, "trace": trace}
+        return {"url": page["url"], "via": "onrender-g", "steps": 2, "trace": trace}
+    if page["kind"] == "html":
+        expired = expired_share_page(page.get("html") or "")
+        if expired:
+            return {
+                "expired": True,
+                "error": f"share link expired at {g_url}: {expired}",
+                "trace": trace,
+            }
     debug("onrender /g miss (status", page.get("status"), ")")
     return None
 
@@ -2321,6 +2348,14 @@ def _resolve_vplink_impl(input_url: str, options: dict | None = None) -> dict:
 
     onrender = _try_onrender(start, opts)
     if onrender:
+        if onrender.get("expired"):
+            return {
+                "ok": False,
+                "url": None,
+                "steps": 0,
+                "trace": onrender.get("trace", []),
+                "error": onrender["error"],
+            }
         return {
             "ok": True,
             "url": onrender["url"],
@@ -2362,6 +2397,13 @@ def resolve_vplink(input_url: str, options: dict | None = None) -> dict:
             if followed and followed.get("url"):
                 result["url"] = followed["url"]
                 result["via"] = followed["via"]
+            elif followed and followed.get("expired"):
+                result["ok"] = False
+                result["url"] = None
+                result["error"] = followed["error"]
+                if followed.get("trace"):
+                    result["trace"] = followed["trace"]
+                return result
         result["url"] = normalize_final(result.get("url") or "")
         start = _telegram_start(result.get("url") or "")
         if start and "start" not in result:

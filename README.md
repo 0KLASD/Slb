@@ -39,23 +39,34 @@ Boundary conditions (tested):
 ### onrender.com links
 
 `https://<app>.onrender.com/s/<id>` 302s to an ad safelink (e.g.
-`arolinks.com`), whose open page embeds the onrender app's own `/g/<id>` URL.
-`/g/<id>` is the real destination endpoint and answers with a direct 302:
+`arolinks.com`) and sets a per-link cookie (`g<id[:8]>`, HttpOnly, 30 min).
+The ad page embeds the onrender app's own `/g/<id>` URL, which answers with a
+direct 302:
 
 ```
+GET https://proliliy123.onrender.com/s/d396bf689f7280c6
+→ 302 https://arolinks.com/...        (sets gd396bf68=...)
 GET https://proliliy123.onrender.com/g/d396bf689f7280c6
 → 302 https://t.me/Waguri_Sensai_Bot?start=vtd396bf689f7280c6
 ```
 
-It needs no cookies or prior visit; unknown ids return a 200 "Link expired"
-page. Both resolvers rewrite `/s/<id>` to `/g/<id>`, so these resolve in one
-request (~2–3s) without touching the ad chain. A vplink `firstp` that points at
-`/g/<id>` is followed the same way, so the code resolves to the bot deep link
-rather than the intermediate onrender URL.
+Both resolvers visit `/s/<id>` first, then `/g/<id>` with the cookie that
+`/s/` set, so they send the same state a browser would and finish in two
+requests (~2–3s) without touching the ad chain. A vplink `firstp` that points
+at `/g/<id>` is followed the same way, so the code resolves to the bot deep
+link rather than the intermediate onrender URL.
 
-The app keeps its own id map, and ids expire or get removed individually; a
-dead id returns that same "Link expired" page, so the resolver reports it as
-`share link expired at <url>: <page message>` instead of a generic `dead end`.
+A dead id returns a small script-free "Link expired" page from both endpoints,
+so the resolver reports `share link expired at <url>: <page message>` instead
+of a generic `dead end`, and does not hand out a bot link that cannot work.
+
+The bot on the other end is explicitly anti-bypass: a `vt<id>` token opened
+outside a real browser session that completed the shortener gets a
+"bypass detected, solve it again" reply instead of the file. There is no file
+URL to extract — the bot delivers the file inside Telegram after the check.
+For these links the only working path is to open the `/s/<id>` URL in a normal
+browser and complete the shortener yourself; resolving it and opening the
+extracted `t.me` link is exactly what the bot flags.
 
 ### LinkForge links
 

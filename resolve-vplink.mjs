@@ -52,7 +52,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.5.9';
+const VERSION = '1.6.0';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -641,16 +641,39 @@ const ONRENDER_RE = /^(https?:\/\/([^/]+\.onrender\.com))\/(?:s|g)\/([^/?#]+)\/?
 // /s/<id> funnels through an ad safelink, while /g/<id> answers with a direct
 // 302 to the final destination and needs no cookies or prior visit. Unknown
 // ids return a 200 "Link expired" page.
+// /s/<id> sets a per-link cookie and says whether the id is still alive;
+// /g/<id> then answers with a direct 302 to the final destination. Visiting
+// /s/ first means /g/ is hit with the same cookie a browser would send, and a
+// dead id is reported as expired instead of handing out a bot link that only
+// trolls.
 async function tryOnrender(start, opts) {
   const m = ONRENDER_RE.exec(start);
   if (!m) return null;
+  const sUrl = `https://${m[2]}/s/${m[3]}`;
   const gUrl = `https://${m[2]}/g/${m[3]}`;
-  const trace = [{ hop: 1, url: gUrl }];
+  const trace = [{ hop: 1, url: sUrl }];
   try {
-    const page = await fetchPage(gUrl, '', opts);
+    const sPage = await fetchPage(sUrl, '', opts);
+    if (sPage.kind === 'html') {
+      const expired = expiredSharePage(sPage.html || '');
+      if (expired) {
+        return { expired: true, error: `share link expired at ${sUrl}: ${expired}`, trace };
+      }
+      debug('onrender /s miss (status', sPage.status, ')');
+      return null;
+    }
+    // /s/ is a redirect into the ad chain; keep its cookie and go to /g/.
+    trace.push({ hop: 2, url: gUrl });
+    const page = await fetchPage(gUrl, sUrl, opts);
     if (page.kind === 'redirect' && isCandidateFinalUrl(page.url)) {
       debug('onrender /g hit:', page.url);
-      return { url: page.url, via: 'onrender-g', steps: 1, trace };
+      return { url: page.url, via: 'onrender-g', steps: 2, trace };
+    }
+    if (page.kind === 'html') {
+      const expired = expiredSharePage(page.html || '');
+      if (expired) {
+        return { expired: true, error: `share link expired at ${gUrl}: ${expired}`, trace };
+      }
     }
     debug('onrender /g miss (status', page.status, ')');
   } catch (e) {
@@ -661,8 +684,7 @@ async function tryOnrender(start, opts) {
 
 async function followOnrender(url, opts) {
   if (!ONRENDER_RE.test(url)) return null;
-  const got = await tryOnrender(url, opts);
-  return got ? { url: got.url, via: got.via } : null;
+  return tryOnrender(url, opts);
 }
 
 // ---------------------------------------------------------------------------
@@ -2029,6 +2051,15 @@ async function resolveVplinkImpl(inputUrl, options = {}) {
 
   const onrender = await tryOnrender(start, opts);
   if (onrender) {
+    if (onrender.expired) {
+      return {
+        ok: false,
+        url: null,
+        steps: 0,
+        trace: onrender.trace,
+        error: onrender.error,
+      };
+    }
     return {
       ok: true,
       url: onrender.url,
@@ -2251,9 +2282,15 @@ export async function resolveVplink(inputUrl, options = {}) {
     // A vplink `firstp` can point at an onrender /g/<id>, which is a 302 to the
     // bot deep link; follow it so the caller gets the real destination.
     const followed = await followOnrender(result.url, { ...DEFAULTS, ...options });
-    if (followed) {
+    if (followed && followed.url) {
       result.url = followed.url;
       result.via = followed.via;
+    } else if (followed && followed.expired) {
+      result.ok = false;
+      result.url = null;
+      result.error = followed.error;
+      if (followed.trace) result.trace = followed.trace;
+      return result;
     }
     result.url = normalizeFinal(result.url);
     try {
