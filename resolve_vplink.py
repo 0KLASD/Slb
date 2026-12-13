@@ -24,13 +24,15 @@ Fast path (default): the article and its countdown are client-side only. The
 first vplink response establishes the session and its JS redirect reveals the
 partner gate URL; requesting the same vplink URL again with that gate as
 Referer immediately returns the open page. Two requests, roughly 2 seconds.
-The full gate/article chain below is kept as a fallback (--slow).
+The full gate/article chain is kept as a fallback (--slow): it honors the
+page's own countdown and emulates the Continue click (it deletes the cookie
+that the page's JS removes).
 
-Other patterns: *.onrender.com/s/<id> links are rewritten to their
-/g/<id> endpoint, which 302s straight to the destination in one request
-(unknown ids return a "Link expired" page). Fetching the chain instantly keeps the session stuck in the gate
-loop, so this resolver honors the page's own countdown and emulates the
-Continue click (it deletes the cookie that the page's JS removes).
+Other patterns: *.onrender.com/{s,g}/<id> links resolve through the share page.
+/s/<id> sets a per-link cookie and 302s into an ad safelink, while /g/<id>
+302s to the bot deep link. This resolver visits /s/ first, keeps that cookie,
+then calls /g/, so a dead id is reported as "share link expired" instead of
+handing back a bot link that cannot work.
 
 LinkForge links (https://url.shortners.workers.dev/<code>) hide the target
 behind a Cloudflare Turnstile. The default path solves that widget through the
@@ -78,7 +80,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
