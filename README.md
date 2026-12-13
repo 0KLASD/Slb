@@ -51,6 +51,12 @@ It needs no cookies or prior visit; unknown ids return a 200 "Link expired"
 page. `resolve_vplink.py` rewrites `/s/<id>` to `/g/<id>`, so these resolve
 in one request (~2–3s) without touching the ad chain.
 
+The app keeps its id map on local disk, so a Render restart can wipe it: after
+that, `/g/<id>` returns the same "Link expired" page for every id, including
+ones that worked before, and the bot's `vt<id>` token cannot validate either.
+The resolver reports that as `share link expired at <url>: <page message>`
+instead of a generic `dead end`.
+
 ### LinkForge links
 
 `https://url.shortners.workers.dev/<code>` (LinkForge) hides the target behind

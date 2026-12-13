@@ -78,7 +78,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.5.7"
+VERSION = "1.5.8"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -342,6 +342,25 @@ def btn7_of(h: str):
 
 def is_opening_page(h: str) -> bool:
     return "Please Wait" in h and "Opening Link" in h
+
+
+EXPIRED_TITLE_RE = re.compile(r"<title>\s*(?:link )?expired\s*</title>", re.I)
+
+
+def expired_share_page(h: str) -> str | None:
+    """Return a dead share-link page's own message, or None.
+
+    Some shorteners answer every unknown, used or expired code with a small
+    script-free "Link expired" page instead of a 404. Surfacing that text is
+    more useful than the generic "dead end".
+    """
+    if len(h) > 4096 or "<script" in h.lower():
+        return None
+    if not EXPIRED_TITLE_RE.search(h):
+        return None
+    m = re.search(r"<p[^>]*>(.*?)</p>", h, re.S | re.I)
+    text = re.sub(r"<[^>]+>", "", m.group(1)).strip() if m else ""
+    return text or "link expired"
 
 
 # Hosts/paths that are still part of the ad chain, not a destination.
@@ -831,6 +850,13 @@ def _resolve_slow(start: str, opts: dict) -> dict:
         via_go = try_go_form(cur, html, referer, opts)
         if via_go:
             return {"ok": True, "url": via_go, "via": "links/go", "steps": hop, "trace": trace}
+
+        expired = expired_share_page(html)
+        if expired:
+            return {
+                "ok": False, "url": None, "steps": hop, "trace": trace,
+                "error": f"share link expired at {cur}: {expired}",
+            }
 
         return {
             "ok": False, "url": None, "steps": hop, "trace": trace,

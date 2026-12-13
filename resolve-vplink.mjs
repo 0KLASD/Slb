@@ -52,7 +52,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.5.7';
+const VERSION = '1.5.8';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -303,6 +303,19 @@ const btn7Of = (h) =>
   null;
 
 const isOpeningPage = (h) => h.includes('Please Wait') && h.includes('Opening Link');
+
+// Some shorteners answer every unknown, used or expired code with a small
+// script-free "Link expired" page instead of a 404. Surfacing that text is
+// more useful than the generic "dead end".
+const EXPIRED_TITLE_RE = /<title>\s*(?:link )?expired\s*<\/title>/i;
+
+function expiredSharePage(h) {
+  if (h.length > 4096 || /<script/i.test(h)) return null;
+  if (!EXPIRED_TITLE_RE.test(h)) return null;
+  const m = h.match(/<p[^>]*>([\s\S]*?)<\/p>/i);
+  const text = m ? m[1].replace(/<[^>]+>/g, '').trim() : '';
+  return text || 'link expired';
+}
 
 // Hosts/paths that are still part of the ad chain, not a destination.
 const GATE_HOSTS = [
@@ -2110,6 +2123,17 @@ async function resolveVplinkImpl(inputUrl, options = {}) {
     // 5. /links/go form (Turnstile-protected)
     const viaGo = await tryGoForm(cur, html, referer, opts);
     if (viaGo) return { ok: true, url: viaGo, via: 'links/go', steps: hop, trace };
+
+    const expired = expiredSharePage(html);
+    if (expired) {
+      return {
+        ok: false,
+        url: null,
+        steps: hop,
+        trace,
+        error: `share link expired at ${cur}: ${expired}`,
+      };
+    }
 
     return {
       ok: false,
