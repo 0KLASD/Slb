@@ -53,11 +53,9 @@ request (~2–3s) without touching the ad chain. A vplink `firstp` that points a
 `/g/<id>` is followed the same way, so the code resolves to the bot deep link
 rather than the intermediate onrender URL.
 
-The app keeps its id map on local disk, so a Render restart can wipe it: after
-that, `/g/<id>` returns the same "Link expired" page for every id, including
-ones that worked before, and the bot's `vt<id>` token cannot validate either.
-The resolver reports that as `share link expired at <url>: <page message>`
-instead of a generic `dead end`.
+The app keeps its own id map, and ids expire or get removed individually; a
+dead id returns that same "Link expired" page, so the resolver reports it as
+`share link expired at <url>: <page message>` instead of a generic `dead end`.
 
 ### LinkForge links
 
