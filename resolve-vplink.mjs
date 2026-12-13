@@ -52,7 +52,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.5.8';
+const VERSION = '1.5.9';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -630,6 +630,39 @@ async function probeVplink(startUrl, referer, opts) {
     debug('probe warn:', e.message);
   }
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// onrender-style short links (e.g. https://app.onrender.com/s/<id>)
+// ---------------------------------------------------------------------------
+
+const ONRENDER_RE = /^(https?:\/\/([^/]+\.onrender\.com))\/(?:s|g)\/([^/?#]+)\/?$/i;
+
+// /s/<id> funnels through an ad safelink, while /g/<id> answers with a direct
+// 302 to the final destination and needs no cookies or prior visit. Unknown
+// ids return a 200 "Link expired" page.
+async function tryOnrender(start, opts) {
+  const m = ONRENDER_RE.exec(start);
+  if (!m) return null;
+  const gUrl = `https://${m[2]}/g/${m[3]}`;
+  const trace = [{ hop: 1, url: gUrl }];
+  try {
+    const page = await fetchPage(gUrl, '', opts);
+    if (page.kind === 'redirect' && isCandidateFinalUrl(page.url)) {
+      debug('onrender /g hit:', page.url);
+      return { url: page.url, via: 'onrender-g', steps: 1, trace };
+    }
+    debug('onrender /g miss (status', page.status, ')');
+  } catch (e) {
+    debug('onrender fast failed:', e.message);
+  }
+  return null;
+}
+
+async function followOnrender(url, opts) {
+  if (!ONRENDER_RE.test(url)) return null;
+  const got = await tryOnrender(url, opts);
+  return got ? { url: got.url, via: got.via } : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1994,6 +2027,17 @@ async function resolveVplinkImpl(inputUrl, options = {}) {
   const opts = { ...DEFAULTS, ...options };
   const start = inputUrl.startsWith('http') ? inputUrl : `https://${inputUrl}`;
 
+  const onrender = await tryOnrender(start, opts);
+  if (onrender) {
+    return {
+      ok: true,
+      url: onrender.url,
+      via: onrender.via,
+      steps: onrender.steps,
+      trace: onrender.trace,
+    };
+  }
+
   if (isLinkforgeUrl(start)) {
     return resolveLinkforge(start, opts);
   }
@@ -2204,6 +2248,13 @@ function normalizeFinal(url) {
 export async function resolveVplink(inputUrl, options = {}) {
   const result = await resolveVplinkImpl(inputUrl, options);
   if (result && result.ok && result.url) {
+    // A vplink `firstp` can point at an onrender /g/<id>, which is a 302 to the
+    // bot deep link; follow it so the caller gets the real destination.
+    const followed = await followOnrender(result.url, { ...DEFAULTS, ...options });
+    if (followed) {
+      result.url = followed.url;
+      result.via = followed.via;
+    }
     result.url = normalizeFinal(result.url);
     try {
       const start = new URL(result.url).searchParams.get('start');

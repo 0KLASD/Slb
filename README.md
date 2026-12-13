@@ -48,8 +48,10 @@ GET https://proliliy123.onrender.com/g/d396bf689f7280c6
 ```
 
 It needs no cookies or prior visit; unknown ids return a 200 "Link expired"
-page. `resolve_vplink.py` rewrites `/s/<id>` to `/g/<id>`, so these resolve
-in one request (~2–3s) without touching the ad chain.
+page. Both resolvers rewrite `/s/<id>` to `/g/<id>`, so these resolve in one
+request (~2–3s) without touching the ad chain. A vplink `firstp` that points at
+`/g/<id>` is followed the same way, so the code resolves to the bot deep link
+rather than the intermediate onrender URL.
 
 The app keeps its id map on local disk, so a Render restart can wipe it: after
 that, `/g/<id>` returns the same "Link expired" page for every id, including

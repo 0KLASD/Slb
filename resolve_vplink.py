@@ -78,7 +78,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.5.8"
+VERSION = "1.5.9"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -2353,6 +2353,15 @@ def _resolve_vplink_impl(input_url: str, options: dict | None = None) -> dict:
 def resolve_vplink(input_url: str, options: dict | None = None) -> dict:
     result = _resolve_vplink_impl(input_url, options)
     if result.get("ok"):
+        opts = {**DEFAULTS, **(options or {})}
+        # A vplink `firstp` can point at an onrender /g/<id>, which is a 302 to
+        # the bot deep link; follow it so the caller gets the real destination.
+        url = result.get("url") or ""
+        if ONRENDER_RE.match(url):
+            followed = _try_onrender(url, opts)
+            if followed and followed.get("url"):
+                result["url"] = followed["url"]
+                result["via"] = followed["via"]
         result["url"] = normalize_final(result.get("url") or "")
         start = _telegram_start(result.get("url") or "")
         if start and "start" not in result:
