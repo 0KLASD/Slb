@@ -80,7 +80,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -916,6 +916,21 @@ def _is_linkforge_url(url: str) -> bool:
     except Exception:
         return False
     return host == LINKFORGE_HOST or host.endswith(".shortners.workers.dev")
+
+
+# leourl.com only serves its steps to phones (Linkscope app on Android, Safari
+# on iPhone). Each of its 5 steps is gated by Turnstile, a signed timestamp and
+# a per-load obfuscated script that fingerprints genuine iOS Safari. It is
+# deliberately not bypassed; the resolver says so instead of a "dead end".
+LEOURL_UNSUPPORTED = (
+    "leourl.com links are not supported: they only unlock on a phone after "
+    "completing the site's steps; open the link on your phone"
+)
+
+
+def _is_leourl(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host == "leourl.com" or host.endswith(".leourl.com")
 
 
 def _is_safelink_family(url: str) -> bool:
@@ -2367,6 +2382,15 @@ def _resolve_vplink_impl(input_url: str, options: dict | None = None) -> dict:
         }
     if ONRENDER_RE.match(start):
         clear_jar()
+
+    if _is_leourl(start):
+        return {
+            "ok": False,
+            "url": None,
+            "steps": 0,
+            "trace": [{"hop": 1, "url": start}],
+            "error": LEOURL_UNSUPPORTED,
+        }
 
     if _is_linkforge_url(start):
         return _resolve_linkforge(start, opts)

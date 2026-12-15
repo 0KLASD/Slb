@@ -52,7 +52,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.6.1';
+const VERSION = '1.6.2';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -2045,6 +2045,23 @@ async function resolveLinkforge(start, opts) {
   };
 }
 
+// leourl.com only serves its steps to phones (Linkscope app on Android, Safari
+// on iPhone). Each of its 5 steps is gated by Turnstile, a signed timestamp and
+// a per-load obfuscated script that fingerprints genuine iOS Safari. It is
+// deliberately not bypassed; the resolver says so instead of a "dead end".
+const LEOURL_UNSUPPORTED =
+  "leourl.com links are not supported: they only unlock on a phone after " +
+  "completing the site's steps; open the link on your phone";
+
+function isLeourl(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === 'leourl.com' || host.endsWith('.leourl.com');
+  } catch {
+    return false;
+  }
+}
+
 async function resolveVplinkImpl(inputUrl, options = {}) {
   const opts = { ...DEFAULTS, ...options };
   const start = inputUrl.startsWith('http') ? inputUrl : `https://${inputUrl}`;
@@ -2067,6 +2084,10 @@ async function resolveVplinkImpl(inputUrl, options = {}) {
       steps: onrender.steps,
       trace: onrender.trace,
     };
+  }
+
+  if (isLeourl(start)) {
+    return { ok: false, url: null, steps: 0, trace: [{ hop: 1, url: start }], error: LEOURL_UNSUPPORTED };
   }
 
   if (isLinkforgeUrl(start)) {

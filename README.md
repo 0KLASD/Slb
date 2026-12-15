@@ -68,6 +68,17 @@ For these links the only working path is to open the `/s/<id>` URL in a normal
 browser and complete the shortener yourself; resolving it and opening the
 extracted `t.me` link is exactly what the bot flags.
 
+### leourl.com links (not supported)
+
+`https://leourl.com/<code>` shows desktops a "phones only" page. On an iPhone it
+runs 5 steps across partner blogs (e.g. `hiddenchronicles.com`). Each step needs
+a Turnstile pass, a signed timestamp and a hash from an obfuscated script that
+changes on every load and checks for genuine iOS Safari. The steps are built to
+stop automation — a spoofed flow, even with a valid Turnstile token, is bounced
+back with `?e=device` — so the resolvers do not bypass them. Both report
+`leourl.com links are not supported ...` right away instead of a `dead end`.
+Open these links on a phone.
+
 ### LinkForge links
 
 `https://url.shortners.workers.dev/<code>` (LinkForge) hides the target behind
