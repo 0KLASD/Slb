@@ -93,11 +93,14 @@ per-load string table and recompute that hash locally, so no WebKit process is
 needed. The first step's Turnstile is solved by the same local warm-browser
 solver (or the resolvr API fallback) used for LinkForge.
 
-The page's countdowns are real, so a successful unlock takes roughly 50–90
-seconds. Direct datacenter IPs get `Bot detected`; the built-in edge proxy is
-required. If a proxy exit is flagged mid-flow the resolver retries once with a
-fresh landing session. `via` is `leourl-web`; the final page can be a Telegram
-bot deep link, and its `start` payload is included in JSON output.
+The page's countdowns are real and enforced server-side — posting early is
+bounced with `?e=wait` — so a successful unlock takes roughly 50–90 seconds.
+The resolver waits only the remaining time measured from the signed `ps`
+timestamp, not a fresh countdown from page arrival. Direct datacenter IPs get
+`Bot detected`; the built-in edge proxy is required. If a proxy exit is flagged
+mid-flow the resolver retries once with a fresh landing session. `via` is
+`leourl-web`; the final page can be a Telegram bot deep link, and its `start`
+payload is included in JSON output.
 
 ### LinkForge links
 

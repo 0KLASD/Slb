@@ -57,7 +57,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.7.0';
+const VERSION = '1.7.1';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -2613,7 +2613,11 @@ async function resolveLeourlOnce(start, opts) {
         }
         const leftMatch = body.match(/var\s+left\s*=\s*(\d+)/);
         const left = leftMatch ? Number(leftMatch[1]) : 5;
-        const target = Math.max(Date.now() / 1000 + left, timestamp + left + 1);
+        // The countdown starts when leourl signs `ps`, not when the page
+        // reaches us. Wait from that server timestamp so page and proxy
+        // latency does not get counted twice; keep a small margin for the
+        // POST's trip back to leourl.
+        const target = timestamp + left + 0.6;
         const delay = Math.max(0, target - Date.now() / 1000);
         debug('leourl wait:', delay.toFixed(1), 's');
         await sleep(delay * 1000);

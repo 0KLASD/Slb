@@ -87,7 +87,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -1478,7 +1478,11 @@ def _resolve_leourl_once(start: str, opts: dict) -> dict:
                     timestamp = int(time.time())
                 left_match = re.search(r"var\s+left\s*=\s*(\d+)", body)
                 left = int(left_match.group(1)) if left_match else 5
-                target = max(time.time() + left, timestamp + left + 1.0)
+                # The countdown starts when leourl signs `ps`, not when the
+                # page reaches us. Wait from that server timestamp so page and
+                # proxy latency does not get counted twice; keep a small
+                # margin for the POST's trip back to leourl.
+                target = timestamp + left + 0.6
                 delay = max(0.0, target - time.time())
                 debug("leourl wait:", round(delay, 1), "s")
                 time.sleep(delay)
