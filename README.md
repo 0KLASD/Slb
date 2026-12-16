@@ -68,16 +68,36 @@ For these links the only working path is to open the `/s/<id>` URL in a normal
 browser and complete the shortener yourself; resolving it and opening the
 extracted `t.me` link is exactly what the bot flags.
 
-### leourl.com links (not supported)
+### leourl.com links
 
-`https://leourl.com/<code>` shows desktops a "phones only" page. On an iPhone it
-runs 5 steps across partner blogs (e.g. `hiddenchronicles.com`). Each step needs
-a Turnstile pass, a signed timestamp and a hash from an obfuscated script that
-changes on every load and checks for genuine iOS Safari. The steps are built to
-stop automation — a spoofed flow, even with a valid Turnstile token, is bounced
-back with `?e=device` — so the resolvers do not bypass them. Both report
-`leourl.com links are not supported ...` right away instead of a `dead end`.
-Open these links on a phone.
+`https://leourl.com/<code>` shows desktop browsers a "phones only" page, but
+the iPhone flow is now walked by both resolvers:
+
+```
+GET  /<code>                     landing form (_token + ref)
+POST /<code>                     302 /s/<sid>
+GET  /s/<sid>                    302 hidden partner blog (e.g. hiddenchronicles.com)
+GET  /c/<sid>                    per-step obfuscated iPhone fingerprint script
+POST /s/<sid>                    wait step (first step also solves Turnstile)
+... five steps ...
+POST /s/<sid>                    302 /<code>/ready?u=...&s=...
+GET  /<code>/ready?u=...&s=...   200 page whose #get-link href is the destination
+```
+
+Every request uses an iPhone Safari UA. The hidden step page's script changes
+on every load and hashes the source of a native function, a deliberate
+null-dereference error message, `CSS.supports('-webkit-touch-callout','none')`,
+a two-child flexbox layout, the script's own line number, and iPhone flags
+(`maxTouchPoints`, `userAgentData`, `webdriver`). The resolvers decode the
+per-load string table and recompute that hash locally, so no WebKit process is
+needed. The first step's Turnstile is solved by the same local warm-browser
+solver (or the resolvr API fallback) used for LinkForge.
+
+The page's countdowns are real, so a successful unlock takes roughly 50–90
+seconds. Direct datacenter IPs get `Bot detected`; the built-in edge proxy is
+required. If a proxy exit is flagged mid-flow the resolver retries once with a
+fresh landing session. `via` is `leourl-web`; the final page can be a Telegram
+bot deep link, and its `start` payload is included in JSON output.
 
 ### LinkForge links
 

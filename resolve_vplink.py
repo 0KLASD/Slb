@@ -44,6 +44,11 @@ the same chain with CDP. That chain often ends at a Telegram ad-group invite;
 the resolver returns the real bot deep link (with its fixed start payload)
 instead and reports the skipped invite as `ad_url`.
 
+leourl.com links are iPhone-only five-step unlocks. The resolver follows the
+iPhone web flow, solves the first step's Turnstile with the local solver, and
+recomputes each step's obfuscated device hash locally; the countdowns make a
+run take roughly a minute.
+
 Usage:
     python3 resolve_vplink.py                  # prompts for a URL
     python3 resolve_vplink.py https://vplink.in/HceiF
@@ -62,6 +67,7 @@ import base64
 import glob
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -73,6 +79,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from html import unescape as html_unescape
 from urllib.parse import parse_qs, urljoin, urlparse
 
 try:
@@ -80,7 +87,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.6.2"
+VERSION = "1.7.0"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -918,19 +925,601 @@ def _is_linkforge_url(url: str) -> bool:
     return host == LINKFORGE_HOST or host.endswith(".shortners.workers.dev")
 
 
-# leourl.com only serves its steps to phones (Linkscope app on Android, Safari
-# on iPhone). Each of its 5 steps is gated by Turnstile, a signed timestamp and
-# a per-load obfuscated script that fingerprints genuine iOS Safari. It is
-# deliberately not bypassed; the resolver says so instead of a "dead end".
-LEOURL_UNSUPPORTED = (
-    "leourl.com links are not supported: they only unlock on a phone after "
-    "completing the site's steps; open the link on your phone"
+# leourl.com serves its five-step unlock to phones only. The flow is:
+#
+#   GET  /<code>                    landing form (_token + ref)
+#   POST /<code>                    302 /s/<sid>
+#   GET  /s/<sid>                   302 hidden blog step
+#   GET  /c/<sid>                   per-step obfuscated iPhone-fingerprint script
+#   POST /s/<sid>                   wait/Turnstile step (iPhone form fields)
+#   ... five steps ...
+#   POST /s/<sid>                   302 /<code>/ready?u=...&s=...
+#
+# The hidden step page fingerprints an iPhone with a per-load script, and the
+# first step also needs a Turnstile token. We use the iPhone UA for every
+# request, solve Turnstile with the normal local solver, and compute the
+# script's device hash locally. Direct datacenter IPs are rejected with
+# "Bot detected"; the built-in proxy is required.
+LEOURL_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 "
+    "Mobile/15E148 Safari/604.1"
 )
+LEOURL_MAX_STEPS = 12
 
 
 def _is_leourl(url: str) -> bool:
     host = (urlparse(url).hostname or "").lower()
     return host == "leourl.com" or host.endswith(".leourl.com")
+
+
+def _leourl_trace(trace: list[dict], url: str) -> None:
+    if not url:
+        return
+    if trace and trace[-1].get("url") == url:
+        return
+    trace.append({"hop": len(trace) + 1, "url": url})
+
+
+def _leourl_text(page: str, limit: int = 220) -> str:
+    page = re.sub(r"<script\b.*?</script>|<style\b.*?</style>", " ", page, flags=re.S | re.I)
+    page = re.sub(r"<[^>]+>", " ", page)
+    page = re.sub(r"\s+", " ", page).strip()
+    return page[:limit]
+
+
+def _leourl_page_error(resp, where: str) -> str | None:
+    text = resp.text or ""
+    low = text.lower()
+    if resp.status_code in (403, 429) or "bot detected" in low:
+        detail = _leourl_text(text) or f"HTTP {resp.status_code}"
+        return f"leourl bot check at {where}: {detail}"
+    if re.search(r"link (?:not found|has expired|is no longer available)", low):
+        detail = _leourl_text(text) or f"HTTP {resp.status_code}"
+        return f"leourl link unavailable at {where}: {detail}"
+    return None
+
+
+def _leourl_request(session, method: str, url: str, opts: dict, data=None,
+                    referer: str = "", origin: str = ""):
+    headers = {
+        "User-Agent": LEOURL_UA,
+        "Accept": (
+            "text/html,application/xhtml+xml,application/xml;q=0.9,"
+            "image/avif,image/webp,*/*;q=0.8"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if referer:
+        headers["Referer"] = referer
+    if origin:
+        headers["Origin"] = origin
+    kwargs = {
+        "headers": headers,
+        "proxies": _proxy_map(opts),
+        "allow_redirects": False,
+        "timeout": _timeout(opts),
+    }
+    if method == "POST":
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        return session.post(url, data=data or {}, **kwargs)
+    return session.get(url, **kwargs)
+
+
+def _leourl_follow(session, url: str, referer: str, opts: dict, trace: list[dict]):
+    cur, ref = url, referer
+    for _ in range(8):
+        resp = _leourl_request(session, "GET", cur, opts, referer=ref)
+        loc = resp.headers.get("Location")
+        if resp.status_code in (301, 302, 303, 307, 308) and loc:
+            nxt = urljoin(cur, loc)
+            ref, cur = cur, nxt
+            _leourl_trace(trace, cur)
+            continue
+        return resp, cur
+    raise RuntimeError("too many leourl redirects at " + cur)
+
+
+def _leourl_form(page: str):
+    for match in re.finditer(r"<form\b([^>]*)>(.*?)</form>", page, re.S | re.I):
+        attrs, body = match.group(1), match.group(2)
+        if not (
+            re.search(r"link-step-go", attrs, re.I)
+            or re.search(r"leourl\.com/[se]/", attrs, re.I)
+        ):
+            continue
+        action = re.search(r"""action\s*=\s*["']([^"']+)["']""", attrs, re.I)
+        fields = {}
+        for inp in re.finditer(r"<input\b([^>]*)>", body, re.I):
+            tag = inp.group(1)
+            name = re.search(r"""name\s*=\s*["']([^"']+)["']""", tag, re.I)
+            value = re.search(r"""value\s*=\s*["']([^"']*)["']""", tag, re.I)
+            if name:
+                fields[name.group(1)] = html_unescape(value.group(1)) if value else ""
+        return {
+            "action": html_unescape(action.group(1)) if action else None,
+            "fields": fields,
+        }
+    return None
+
+
+def _leourl_final_link(page: str) -> str | None:
+    for match in re.finditer(r"<a\b([^>]*)>", page, re.I):
+        attrs = match.group(1)
+        if not re.search(r"""\bid\s*=\s*["']?get-link\b""", attrs, re.I):
+            continue
+        href = re.search(r"""\bhref\s*=\s*["']([^"']+)["']""", attrs, re.I)
+        if href:
+            return html_unescape(href.group(1))
+    return None
+
+
+def _leourl_decode_script(script: str) -> str:
+    match = re.search(
+        r"function\s+(\w+)\s*\(\s*a\s*\)\s*\{\s*var\s+o\s*=\s*[\"']\s*[\"']\s*;\s*"
+        r"for\s*\(\s*var\s+i\s*=\s*0\s*;\s*i\s*<\s*a\.length\s*;\s*i\+\+\s*\)\s*"
+        r"\{\s*o\s*\+=\s*String\.fromCharCode\(\s*a\s*\[\s*i\s*\]\s*([+-])\s*(\d+)\s*\)\s*"
+        r"\}\s*return\s+o\s*\}",
+        script,
+        re.S,
+    )
+    if not match:
+        return script
+    name, sign, number = match.group(1), match.group(2), int(match.group(3))
+    delta = -number if sign == "-" else number
+
+    def repl(call):
+        chars = "".join(chr(int(value) + delta) for value in call.group(1).split(","))
+        return repr(chars)
+
+    return re.sub(
+        re.escape(name) + r"\(\s*\[([0-9,]+)\]\s*\)", repl, script
+    )
+
+
+def _leourl_split_plus(expr: str) -> list[str]:
+    parts: list[str] = []
+    cur = ""
+    quote = None
+    escaped = False
+    depth = 0
+    for ch in expr:
+        if quote:
+            cur += ch
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in "'\"":
+            quote = ch
+            cur += ch
+        elif ch in "([{":
+            depth += 1
+            cur += ch
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            cur += ch
+        elif ch == "+" and depth == 0:
+            parts.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        parts.append(cur.strip())
+    return parts
+
+
+def _leourl_js_string(expr: str) -> str | None:
+    expr = expr.strip()
+    if len(expr) < 2 or expr[0] not in "'\"" or expr[-1] != expr[0]:
+        return None
+    try:
+        import ast
+
+        return ast.literal_eval(expr)
+    except Exception:
+        body = expr[1:-1]
+        return (
+            body.replace("\\/", "/")
+            .replace("\\'", "'")
+            .replace('\\"', '"')
+        )
+
+
+def _leourl_layout_widths(css: list[str]) -> str | None:
+    container = None
+    for value in css:
+        if "display:flex" in value.replace(" ", "") and re.search(
+            r"(?<![-a-z])width:\s*(\d+)px", value
+        ):
+            container = value
+            break
+    if container is None:
+        return None
+    children = [value for value in css if value is not container and "flex:" in value]
+    if len(children) < 2:
+        return None
+
+    def props(value: str) -> dict[str, str]:
+        out = {}
+        for part in value.split(";"):
+            if ":" in part:
+                key, val = part.split(":", 1)
+                out[key.strip()] = val.strip()
+        return out
+
+    def px(value: str) -> float:
+        match = re.search(r"(-?\d+(?:\.\d+)?)px", value)
+        return float(match.group(1)) if match else 0.0
+
+    def first_number(value: str) -> int:
+        match = re.search(r"-?\d+(?:\.\d+)?", value)
+        return int(float(match.group(0))) if match else 0
+
+    def left_padding(value: str) -> float:
+        values = re.findall(r"(-?\d+(?:\.\d+)?)px", value)
+        if not values:
+            return 0.0
+        if len(values) in (1, 2):
+            return float(values[-1])
+        if len(values) == 3:
+            return float(values[1])
+        return float(values[3])
+
+    base = props(container)
+    first = props(children[0])
+    second = props(children[1])
+    width = px(base.get("width", ""))
+    pad = left_padding(second.get("padding", "0"))
+    grow_first = first_number(first.get("flex", "0"))
+    grow_second = first_number(second.get("flex", "0"))
+    if grow_first + grow_second == 0:
+        return None
+    free = width - pad
+    first_width = free * grow_first / (grow_first + grow_second)
+    second_width = free * grow_second / (grow_first + grow_second) + pad
+    return f"{math.floor(first_width + 0.5)},{math.floor(second_width + 0.5)}"
+
+
+def _leourl_fingerprint(script: str):
+    """Return (input field name, value) for the current /c/<sid> script.
+
+    The script is rebuilt on every step. It hashes the native function source,
+    a deliberate null-dereference message, CSS.supports, a flexbox layout pair,
+    the script line number and iPhone flags. The values below mirror WebKit on
+    an iPhone; see README for the field format.
+    """
+    page = _leourl_decode_script(script)
+    lines = page.splitlines()
+
+    field = None
+    match = re.search(r"""\.name\s*=\s*(["'])([^"']+)\1""", page)
+    if match:
+        field = match.group(2)
+    if not field:
+        match = re.search(
+            r"""setAttribute\(\s*["']name["']\s*,\s*(["'])([^"']+)\1""",
+            page,
+        )
+        if match:
+            field = match.group(2)
+
+    hash_calls = []
+    for line in lines:
+        found = [
+            (m.group(1), m.group(2), int(m.group(3)), int(m.group(4)))
+            for m in re.finditer(
+                r"\b(\w+)\s*\(\s*(\w+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", line
+            )
+        ]
+        if len(found) >= 2 and "var " in line:
+            hash_calls = found
+            break
+    if not hash_calls:
+        return field, None
+    concat_var = hash_calls[0][1]
+
+    concat_expr = None
+    for line in lines:
+        match = re.search(
+            r"\bvar\s+" + re.escape(concat_var) + r"\s*=\s*(.+?)\s*;?\s*$", line
+        )
+        if match and "+" in match.group(1):
+            concat_expr = match.group(1).rstrip(";").strip()
+            break
+    if not concat_expr:
+        return field, None
+
+    values: dict[str, str] = {}
+
+    for match in re.finditer(
+        r"\bvar\s+(\w+)\s*=\s*\w+\s*\[\s*[\"']Function[\"']\s*\]\s*"
+        r"\[\s*[\"']prototype[\"']\s*\]\s*\[\s*[\"']toString[\"']\s*\]\s*"
+        r"\[\s*[\"']call[\"']\s*\]\s*\(([^;]+)\);",
+        page,
+    ):
+        var, arg = match.group(1), match.group(2)
+        props = re.findall(r"\[\s*[\"']([^\"']+)[\"']\s*\]", arg)
+        if not props:
+            props = re.findall(r"\.(\w+)", arg)
+        if props:
+            values[var] = f"function {props[-1]}() {{\n    [native code]\n}}"
+        break
+
+    null_var = None
+    index_var = None
+    match = re.search(r"\bvar\s+(\w+)\s*=\s*null\s*,\s*(\w+)\s*=\s*(\d+)", page)
+    if match:
+        null_var, index_var = match.group(1), match.group(2)
+        message = re.search(
+            r"catch\s*\(\s*\w+\s*\)\s*\{\s*(\w+)\s*=\s*String\(\s*\w+\s*"
+            r"\[\s*[\"']message[\"']\s*\]\s*\)",
+            page,
+        )
+        if message:
+            values[message.group(1)] = (
+                f"null is not an object (evaluating '{null_var}[{index_var}]')"
+            )
+
+    for match in re.finditer(
+        r"\bvar\s+(\w+)\s*=\s*String\(\s*\w+\s*\[\s*[\"']CSS[\"']\s*\]\s*"
+        r"\[\s*[\"']supports[\"']\s*\]\s*\(([^;]*)\)\s*\);",
+        page,
+    ):
+        var, arg = match.group(1), match.group(2)
+        args = re.findall(r"[\"']([^\"']*)[\"']", arg)
+        values[var] = "true" if args[:2] == ["-webkit-touch-callout", "none"] else "false"
+
+    for match in re.finditer(r"\bvar\s+(\w+)\s*=\s*([^;]*maxTouchPoints[^;]*);", page):
+        var, rhs = match.group(1), match.group(2)
+        bits = ""
+        for term in _leourl_split_plus(rhs):
+            term = term.strip()
+            literal = _leourl_js_string(term)
+            if literal is not None:
+                bits += literal
+            elif "maxTouchPoints" in term:
+                negative = bool(re.search(r"[=!]==?\s*0\b|<\s*1\b", term))
+                bits += "0" if negative else "1"
+            elif "userAgentData" in term or "webdriver" in term:
+                bits += "0"
+        values[var] = bits
+
+    css = [
+        m.group(2)
+        for m in re.finditer(r"style\.cssText\s*=\s*([\"'])(.*?)\1\s*;", page)
+    ]
+    widths = _leourl_layout_widths(css)
+    if widths:
+        for line in lines:
+            match = re.search(r"\bvar\s+(\w+)\s*=\s*[^;]*offsetWidth[^;]*;", line)
+            if match:
+                values[match.group(1)] = widths
+                break
+
+    error_line = None
+    for index, line in enumerate(lines, 1):
+        if re.search(
+            r"new\s+(?:\w+\s*\[\s*[\"']Error[\"']\s*\]|\w+\s*\.\s*Error|Error)\s*\(",
+            line,
+        ):
+            error_line = index
+            break
+    if error_line is not None:
+        for line in lines:
+            match = re.search(
+                r"\bvar\s+(\w+)\s*=\s*String\(\s*\w+\s*"
+                r"\[\s*[\"']line[\"']\s*\]\s*\)",
+                line,
+            )
+            if match:
+                values[match.group(1)] = str(error_line)
+                break
+
+    text = ""
+    for part in _leourl_split_plus(concat_expr):
+        part = part.strip()
+        literal = _leourl_js_string(part)
+        if literal is not None:
+            text += literal
+        elif part in values:
+            text += values[part]
+        elif re.fullmatch(r"-?\d+(?:\.\d+)?", part):
+            text += str(int(float(part)))
+        elif "maxTouchPoints" in part:
+            text += "1"
+        elif "userAgentData" in part or "webdriver" in part:
+            text += "0"
+        else:
+            return field, None
+
+    def hash_term(value: str, seed: int, prime: int) -> str:
+        result = seed & 0xFFFFFFFF
+        units = value.encode("utf-16-le")
+        for index in range(0, len(units), 2):
+            code = units[index] | (units[index + 1] << 8)
+            result = ((result ^ code) * prime) & 0xFFFFFFFF
+        return format(result, "x")
+
+    digest = "".join(hash_term(text, seed, prime) for _, _, seed, prime in hash_calls)
+    return field, digest
+
+
+def _resolve_leourl(start: str, opts: dict) -> dict:
+    result = _resolve_leourl_once(start, opts)
+    if not result.get("ok") and "bot check" in (result.get("error") or "").lower():
+        # The edge proxy rotates exit IPs; one flagged connection can fail at
+        # any step. A fresh landing session usually gets a clean exit.
+        debug("leourl: bot check, retrying with a fresh session")
+        time.sleep(1.0)
+        return _resolve_leourl_once(start, opts)
+    return result
+
+
+def _resolve_leourl_once(start: str, opts: dict) -> dict:
+    trace = [{"hop": 1, "url": start}]
+    session = requests.Session()
+
+    def fail(message: str) -> dict:
+        return {"ok": False, "url": None, "steps": len(trace), "trace": trace, "error": message}
+
+    def result(final: str) -> dict:
+        if CATBOX_RE.match(final):
+            return fail("leourl returned the catbox placeholder: " + final)
+        out = {
+            "ok": True,
+            "url": final,
+            "via": "leourl-web",
+            "steps": len(trace),
+            "trace": trace,
+        }
+        payload = _telegram_start(final)
+        if payload:
+            out["start"] = payload
+        return out
+
+    try:
+        landing = _leourl_request(session, "GET", start, opts)
+        error = _leourl_page_error(landing, start)
+        if error:
+            return fail(error)
+        token = _form_value(landing.text or "", "_token")
+        ref = _form_value(landing.text or "", "ref") or ""
+        if not token:
+            return fail(
+                "leourl landing page had no unlock form at "
+                + start
+                + (": " + _leourl_text(landing.text or "") if landing.text else "")
+            )
+
+        posted = _leourl_request(
+            session,
+            "POST",
+            start,
+            opts,
+            data={"_token": token, "ref": ref},
+            referer=start,
+            origin=f"{urlparse(start).scheme}://{urlparse(start).netloc}",
+        )
+        location = posted.headers.get("Location")
+        if posted.status_code not in (301, 302, 303, 307, 308) or not location:
+            error = _leourl_page_error(posted, start)
+            return fail(error or ("leourl landing POST failed: HTTP %s" % posted.status_code))
+        share_url = urljoin(start, location)
+        match = re.search(r"/s/([^/?#]+)", share_url)
+        if not match:
+            return fail("leourl landing POST did not return a share session: " + share_url)
+        sid = match.group(1)
+        _leourl_trace(trace, share_url)
+
+        page, current = _leourl_follow(session, share_url, start, opts, trace)
+
+        for _ in range(LEOURL_MAX_STEPS):
+            body = page.text or ""
+            error = _leourl_page_error(page, current)
+            if error:
+                return fail(error)
+            final = _leourl_final_link(body)
+            if final:
+                final = urljoin(current, final)
+                _leourl_trace(trace, final)
+                return result(final)
+
+            form = _leourl_form(body)
+            if not form:
+                return fail(
+                    "leourl step page had no unlock form at "
+                    + current
+                    + (": " + _leourl_text(body) if body else "")
+                )
+
+            script = _leourl_request(
+                session,
+                "GET",
+                "https://leourl.com/c/" + sid,
+                opts,
+                referer=current,
+            )
+            if script.status_code != 200:
+                return fail(
+                    "leourl fingerprint script failed: HTTP %s" % script.status_code
+                )
+            field, value = _leourl_fingerprint(script.text or "")
+            if not field or not value:
+                return fail("leourl fingerprint script could not be parsed")
+
+            fields = dict(form["fields"])
+            data = dict(fields)
+            data["d"] = "ios"
+            data[field] = value
+
+            if "human" in fields or "cf-turnstile-response" in fields:
+                sitekey_match = SITEKEY_RE.search(body)
+                if not sitekey_match:
+                    return fail("leourl step 1 page had no Turnstile sitekey")
+                turnstile = _solve_turnstile(
+                    current, sitekey_match.group(1), None, opts
+                )
+                if not turnstile:
+                    return fail(
+                        "leourl step 1 needs Turnstile; the local solver and "
+                        "resolvr API both failed"
+                    )
+                data["human"] = "1"
+                data["cf-turnstile-response"] = turnstile
+            else:
+                stamp = fields.get("ps", "")
+                try:
+                    timestamp = int(stamp.split(".", 1)[0])
+                except Exception:
+                    timestamp = int(time.time())
+                left_match = re.search(r"var\s+left\s*=\s*(\d+)", body)
+                left = int(left_match.group(1)) if left_match else 5
+                target = max(time.time() + left, timestamp + left + 1.0)
+                delay = max(0.0, target - time.time())
+                debug("leourl wait:", round(delay, 1), "s")
+                time.sleep(delay)
+
+            action = urljoin(current, form["action"] or current)
+            origin = f"{urlparse(current).scheme}://{urlparse(current).netloc}"
+            step = _leourl_request(
+                session,
+                "POST",
+                action,
+                opts,
+                data=data,
+                referer=current,
+                origin=origin,
+            )
+            error = _leourl_page_error(step, current)
+            if error:
+                return fail(error)
+            location = step.headers.get("Location")
+            if step.status_code in (301, 302, 303, 307, 308) and location:
+                nxt = urljoin(action, location)
+                if re.search(r"[?&]e=", nxt):
+                    return fail("leourl rejected the step form: " + nxt)
+                _leourl_trace(trace, nxt)
+                page, current = _leourl_follow(session, nxt, current, opts, trace)
+                continue
+
+            final = _leourl_final_link(step.text or "")
+            if final:
+                final = urljoin(current, final)
+                _leourl_trace(trace, final)
+                return result(final)
+            return fail(
+                "leourl step returned no redirect at "
+                + current
+                + (": " + _leourl_text(step.text or "") if step.text else "")
+            )
+
+        return fail("leourl exceeded %s steps" % LEOURL_MAX_STEPS)
+    except Exception as exc:
+        return fail(f"leourl request failed: {exc}")
 
 
 def _is_safelink_family(url: str) -> bool:
@@ -2384,13 +2973,7 @@ def _resolve_vplink_impl(input_url: str, options: dict | None = None) -> dict:
         clear_jar()
 
     if _is_leourl(start):
-        return {
-            "ok": False,
-            "url": None,
-            "steps": 0,
-            "trace": [{"hop": 1, "url": start}],
-            "error": LEOURL_UNSUPPORTED,
-        }
+        return _resolve_leourl(start, opts)
 
     if _is_linkforge_url(start):
         return _resolve_linkforge(start, opts)

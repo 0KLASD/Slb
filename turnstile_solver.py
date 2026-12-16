@@ -258,8 +258,6 @@ class LocalSolver:
         # The page submits the token as soon as Turnstile passes. Abort that
         # POST before it is sent: a Turnstile token is single-use, so letting
         # the browser consume it makes the resolver's own POST fail with 403.
-        parsed = urllib.parse.urlparse(url)
-        origin = f"{parsed.scheme}://{parsed.netloc}"
 
         def handler(route):
             try:
@@ -287,7 +285,10 @@ class LocalSolver:
                 pass
 
         try:
-            page.route(origin + "/**", handler)
+            # Match every request, not just the challenge origin: some forms
+            # post the token to a different host (leourl's hidden step page
+            # posts to leourl.com while loaded from a partner blog).
+            page.route("**/*", handler)
         except Exception:
             pass
         start = time.time()
@@ -327,7 +328,7 @@ class LocalSolver:
                 time.sleep(0.05)
         finally:
             try:
-                page.unroute(origin + "/**", handler)
+                page.unroute("**/*", handler)
             except Exception:
                 pass
             try:

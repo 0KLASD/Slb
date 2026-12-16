@@ -31,6 +31,11 @@
 // drives the same chain with CDP. That chain often ends at an ad-group invite;
 // the real bot deep link is returned instead (see ad_url).
 //
+// leourl.com links are iPhone-only five-step unlocks. The resolver follows the
+// iPhone web flow, solves the first step's Turnstile with the local solver,
+// and recomputes each step's obfuscated device hash locally; the countdowns
+// make a run take roughly a minute.
+//
 // Usage:
 //   node resolve-vplink.mjs https://vplink.in/HceiF
 //   node resolve-vplink.mjs https://vplink.in/HceiF --json
@@ -52,7 +57,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.6.2';
+const VERSION = '1.7.0';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -2045,13 +2050,25 @@ async function resolveLinkforge(start, opts) {
   };
 }
 
-// leourl.com only serves its steps to phones (Linkscope app on Android, Safari
-// on iPhone). Each of its 5 steps is gated by Turnstile, a signed timestamp and
-// a per-load obfuscated script that fingerprints genuine iOS Safari. It is
-// deliberately not bypassed; the resolver says so instead of a "dead end".
-const LEOURL_UNSUPPORTED =
-  "leourl.com links are not supported: they only unlock on a phone after " +
-  "completing the site's steps; open the link on your phone";
+// leourl.com serves its five-step unlock to phones only. The flow is:
+//
+//   GET  /<code>                    landing form (_token + ref)
+//   POST /<code>                    302 /s/<sid>
+//   GET  /s/<sid>                   302 hidden blog step
+//   GET  /c/<sid>                   per-step obfuscated iPhone fingerprint
+//   POST /s/<sid>                   wait/Turnstile step (iPhone form fields)
+//   ... five steps ...
+//   POST /s/<sid>                   302 /<code>/ready?u=...&s=...
+//
+// The step page hashes an iPhone's native functions, a CSS layout and script
+// line number in a per-load script. The first step also needs Turnstile. Both
+// resolvers use the iPhone UA, the normal local solver, and a local hash of
+// the script so no browser is needed for the fingerprint itself.
+const LEOURL_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) ' +
+  'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 ' +
+  'Mobile/15E148 Safari/604.1';
+const LEOURL_MAX_STEPS = 12;
 
 function isLeourl(url) {
   try {
@@ -2059,6 +2076,578 @@ function isLeourl(url) {
     return host === 'leourl.com' || host.endsWith('.leourl.com');
   } catch {
     return false;
+  }
+}
+
+function leourlTrace(trace, url) {
+  if (!url) return;
+  if (trace.length && trace[trace.length - 1].url === url) return;
+  trace.push({ hop: trace.length + 1, url });
+}
+
+function leourlText(page, limit = 220) {
+  return page
+    .replace(/<script\b[\s\S]*?<\/script>|<style\b[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, limit);
+}
+
+function decodeEntities(value) {
+  return value
+    .replace(/&amp;/gi, '&')
+    .replace(/&#0*38;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>');
+}
+
+function leourlPageError(page, where) {
+  const text = page.html || '';
+  const low = text.toLowerCase();
+  if (page.status === 403 || page.status === 429 || low.includes('bot detected')) {
+    const detail = leourlText(text) || `HTTP ${page.status}`;
+    return `leourl bot check at ${where}: ${detail}`;
+  }
+  if (/link (?:not found|has expired|is no longer available)/i.test(text)) {
+    const detail = leourlText(text) || `HTTP ${page.status}`;
+    return `leourl link unavailable at ${where}: ${detail}`;
+  }
+  return null;
+}
+
+async function leourlFetch(url, referer, opts) {
+  const headers = {
+    'User-Agent': LEOURL_UA,
+    Accept:
+      'text/html,application/xhtml+xml,application/xml;q=0.9,' +
+      'image/avif,image/webp,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+    ...(referer ? { Referer: referer } : {}),
+    ...(jar.size ? { Cookie: cookieHeader() } : {}),
+  };
+  const res = await fetch(url, {
+    headers,
+    redirect: 'manual',
+    signal: AbortSignal.timeout(opts.timeoutMs),
+  });
+  saveSetCookie(res.headers);
+  const loc = res.headers.get('location');
+  if (loc) return { kind: 'redirect', status: res.status, url: new URL(loc, url).href };
+  const html = await res.text();
+  return { kind: 'html', status: res.status, html };
+}
+
+async function leourlPost(url, data, referer, origin, opts) {
+  const headers = {
+    'User-Agent': LEOURL_UA,
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Content-Type': 'application/x-www-form-urlencoded',
+    ...(referer ? { Referer: referer } : {}),
+    ...(origin ? { Origin: origin } : {}),
+    ...(jar.size ? { Cookie: cookieHeader() } : {}),
+  };
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: new URLSearchParams(data).toString(),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(opts.timeoutMs),
+  });
+  saveSetCookie(res.headers);
+  const loc = res.headers.get('location');
+  if (loc) return { kind: 'redirect', status: res.status, url: new URL(loc, url).href };
+  const html = await res.text();
+  return { kind: 'html', status: res.status, html };
+}
+
+async function leourlFollow(url, referer, opts, trace) {
+  let cur = url;
+  let ref = referer;
+  for (let i = 0; i < 8; i++) {
+    const page = await leourlFetch(cur, ref, opts);
+    if (page.kind === 'redirect') {
+      ref = cur;
+      cur = page.url;
+      leourlTrace(trace, cur);
+      continue;
+    }
+    return { page, url: cur };
+  }
+  throw new Error('too many leourl redirects at ' + cur);
+}
+
+function leourlForm(html) {
+  for (const match of html.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi)) {
+    const attrs = match[1];
+    const body = match[2];
+    if (!/link-step-go/i.test(attrs) && !/leourl\.com\/[se]\//i.test(attrs)) continue;
+    const action = attrs.match(/action\s*=\s*["']([^"']+)["']/i);
+    const fields = {};
+    for (const input of body.matchAll(/<input\b([^>]*)>/gi)) {
+      const tag = input[1];
+      const name = tag.match(/name\s*=\s*["']([^"']+)["']/i);
+      const value = tag.match(/value\s*=\s*["']([^"']*)["']/i);
+      if (name) fields[name[1]] = value ? decodeEntities(value[1]) : '';
+    }
+    return {
+      action: action ? decodeEntities(action[1]) : null,
+      fields,
+    };
+  }
+  return null;
+}
+
+function leourlFinalLink(html) {
+  for (const match of html.matchAll(/<a\b([^>]*)>/gi)) {
+    const attrs = match[1];
+    if (!/\bid\s*=\s*["']?get-link\b/i.test(attrs)) continue;
+    const href = attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i);
+    if (href) return decodeEntities(href[1]);
+  }
+  return null;
+}
+
+function decodeLeourlScript(script) {
+  const match = script.match(
+    /function\s+(\w+)\s*\(\s*a\s*\)\s*\{\s*var\s+o\s*=\s*["']\s*["']\s*;\s*for\s*\(\s*var\s+i\s*=\s*0\s*;\s*i\s*<\s*a\.length\s*;\s*i\+\+\s*\)\s*\{\s*o\s*\+=\s*String\.fromCharCode\(\s*a\s*\[\s*i\s*\]\s*([+-])\s*(\d+)\s*\)\s*\}\s*return\s+o\s*\}/,
+  );
+  if (!match) return script;
+  const name = match[1];
+  const delta = match[2] === '-' ? -Number(match[3]) : Number(match[3]);
+  const pattern = new RegExp(
+    name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\(\\s*\\[([0-9,]+)\\]\\s*\\)',
+    'g',
+  );
+  return script.replace(pattern, (_whole, values) => {
+    let text = '';
+    for (const value of values.split(',')) text += String.fromCharCode(Number(value) + delta);
+    return JSON.stringify(text);
+  });
+}
+
+function splitPlus(expr) {
+  const parts = [];
+  let cur = '';
+  let quote = null;
+  let escaped = false;
+  let depth = 0;
+  for (const ch of expr) {
+    if (quote) {
+      cur += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+    } else if ('([{'.includes(ch)) {
+      depth++;
+      cur += ch;
+    } else if (')]}'.includes(ch)) {
+      depth = Math.max(0, depth - 1);
+      cur += ch;
+    } else if (ch === '+' && depth === 0) {
+      parts.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+function leourlJsString(expr) {
+  expr = expr.trim();
+  if (expr.length < 2) return null;
+  const quote = expr[0];
+  if ((quote !== "'" && quote !== '"') || expr[expr.length - 1] !== quote) return null;
+  const body = expr.slice(1, -1);
+  let out = '';
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch !== '\\') {
+      out += ch;
+      continue;
+    }
+    i++;
+    if (i >= body.length) break;
+    const next = body[i];
+    if (next === 'n') out += '\n';
+    else if (next === 'r') out += '\r';
+    else if (next === 't') out += '\t';
+    else if (next === 'b') out += '\b';
+    else if (next === 'f') out += '\f';
+    else if (next === 'v') out += '\v';
+    else if (next === '0') out += '\0';
+    else if (next === 'x') {
+      out += String.fromCharCode(parseInt(body.slice(i + 1, i + 3), 16));
+      i += 2;
+    } else if (next === 'u') {
+      out += String.fromCharCode(parseInt(body.slice(i + 1, i + 5), 16));
+      i += 4;
+    } else if (next === '\n') {
+      // line continuation
+    } else {
+      out += next;
+    }
+  }
+  return out;
+}
+
+function leourlLayoutWidths(css) {
+  const container = css.find(
+    (value) =>
+      value.replace(/\s+/g, '').includes('display:flex') &&
+      /(?<![-a-z])width:\s*(\d+)px/.test(value),
+  );
+  if (container === undefined) return null;
+  const children = css.filter((value) => value !== container && value.includes('flex:'));
+  if (children.length < 2) return null;
+
+  const props = (value) => {
+    const out = {};
+    for (const part of value.split(';')) {
+      const index = part.indexOf(':');
+      if (index !== -1) out[part.slice(0, index).trim()] = part.slice(index + 1).trim();
+    }
+    return out;
+  };
+  const px = (value) => {
+    const match = value.match(/(-?\d+(?:\.\d+)?)px/);
+    return match ? Number(match[1]) : 0;
+  };
+  const firstNumber = (value) => {
+    const match = value.match(/-?\d+(?:\.\d+)?/);
+    return match ? Math.trunc(Number(match[0])) : 0;
+  };
+  const leftPadding = (value) => {
+    const values = [...value.matchAll(/(-?\d+(?:\.\d+)?)px/g)].map((m) => Number(m[1]));
+    if (!values.length) return 0;
+    if (values.length === 1 || values.length === 2) return values[values.length - 1];
+    if (values.length === 3) return values[1];
+    return values[3];
+  };
+
+  const base = props(container);
+  const first = props(children[0]);
+  const second = props(children[1]);
+  const width = px(base.width || '');
+  const pad = leftPadding(second.padding || '0');
+  const growFirst = firstNumber(first.flex || '0');
+  const growSecond = firstNumber(second.flex || '0');
+  if (growFirst + growSecond === 0) return null;
+  const free = width - pad;
+  const firstWidth = (free * growFirst) / (growFirst + growSecond);
+  const secondWidth = (free * growSecond) / (growFirst + growSecond) + pad;
+  return `${Math.floor(firstWidth + 0.5)},${Math.floor(secondWidth + 0.5)}`;
+}
+
+function leourlFingerprint(script) {
+  const page = decodeLeourlScript(script);
+  const lines = page.split('\n');
+
+  let field = null;
+  let match = page.match(/\.name\s*=\s*(["'])([^"']+)\1/);
+  if (match) field = match[2];
+  if (!field) {
+    match = page.match(/setAttribute\(\s*["']name["']\s*,\s*(["'])([^"']+)\1/);
+    if (match) field = match[2];
+  }
+
+  let hashCalls = [];
+  for (const line of lines) {
+    const found = [
+      ...line.matchAll(/\b(\w+)\s*\(\s*(\w+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/g),
+    ].map((m) => [m[1], m[2], Number(m[3]), Number(m[4])]);
+    if (found.length >= 2 && line.includes('var ')) {
+      hashCalls = found;
+      break;
+    }
+  }
+  if (!hashCalls.length) return { field, value: null };
+  const concatVar = hashCalls[0][1];
+
+  let concatExpr = null;
+  for (const line of lines) {
+    const re = new RegExp(
+      '\\bvar\\s+' + concatVar.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*=\\s*(.+?)\\s*;?\\s*$',
+    );
+    const found = line.match(re);
+    if (found && found[1].includes('+')) {
+      concatExpr = found[1].replace(/;\s*$/, '').trim();
+      break;
+    }
+  }
+  if (!concatExpr) return { field, value: null };
+
+  const values = {};
+
+  const native = page.match(
+    /\bvar\s+(\w+)\s*=\s*\w+\s*\[\s*["']Function["']\s*\]\s*\[\s*["']prototype["']\s*\]\s*\[\s*["']toString["']\s*\]\s*\[\s*["']call["']\s*\]\s*\(([^;]+)\);/,
+  );
+  if (native) {
+    const arg = native[2];
+    let props = [...arg.matchAll(/\[\s*["']([^"']+)["']\s*\]/g)].map((m) => m[1]);
+    if (!props.length) props = [...arg.matchAll(/\.(\w+)/g)].map((m) => m[1]);
+    if (props.length) {
+      values[native[1]] = `function ${props[props.length - 1]}() {\n    [native code]\n}`;
+    }
+  }
+
+  const nullAssign = page.match(/\bvar\s+(\w+)\s*=\s*null\s*,\s*(\w+)\s*=\s*(\d+)/);
+  if (nullAssign) {
+    const message = page.match(
+      /catch\s*\(\s*\w+\s*\)\s*\{\s*(\w+)\s*=\s*String\(\s*\w+\s*\[\s*["']message["']\s*\]\s*\)/,
+    );
+    if (message) {
+      values[message[1]] = `null is not an object (evaluating '${nullAssign[1]}[${nullAssign[2]}]')`;
+    }
+  }
+
+  for (const m of page.matchAll(
+    /\bvar\s+(\w+)\s*=\s*String\(\s*\w+\s*\[\s*["']CSS["']\s*\]\s*\[\s*["']supports["']\s*\]\s*\(([^;]*)\)\s*\);/g,
+  )) {
+    const args = [...m[2].matchAll(/["']([^"']*)["']/g)].map((x) => x[1]);
+    values[m[1]] =
+      args[0] === '-webkit-touch-callout' && args[1] === 'none' ? 'true' : 'false';
+  }
+
+  for (const m of page.matchAll(/\bvar\s+(\w+)\s*=\s*([^;]*maxTouchPoints[^;]*);/g)) {
+    let bits = '';
+    for (let term of splitPlus(m[2])) {
+      term = term.trim();
+      const literal = leourlJsString(term);
+      if (literal !== null) {
+        bits += literal;
+      } else if (term.includes('maxTouchPoints')) {
+        const negative = /[=!]==?\s*0\b|<\s*1\b/.test(term);
+        bits += negative ? '0' : '1';
+      } else if (term.includes('userAgentData') || term.includes('webdriver')) {
+        bits += '0';
+      }
+    }
+    values[m[1]] = bits;
+  }
+
+  const css = [...page.matchAll(/style\.cssText\s*=\s*(["'])(.*?)\1\s*;/g)].map((m) => m[2]);
+  const widths = leourlLayoutWidths(css);
+  if (widths) {
+    for (const line of lines) {
+      const found = line.match(/\bvar\s+(\w+)\s*=\s*[^;]*offsetWidth[^;]*;/);
+      if (found) {
+        values[found[1]] = widths;
+        break;
+      }
+    }
+  }
+
+  let errorLine = null;
+  for (let i = 0; i < lines.length; i++) {
+    if (/new\s+(?:\w+\s*\[\s*["']Error["']\s*\]|\w+\s*\.\s*Error|Error)\s*\(/.test(lines[i])) {
+      errorLine = i + 1;
+      break;
+    }
+  }
+  if (errorLine !== null) {
+    for (const line of lines) {
+      const found = line.match(
+        /\bvar\s+(\w+)\s*=\s*String\(\s*\w+\s*\[\s*["']line["']\s*\]\s*\)/,
+      );
+      if (found) {
+        values[found[1]] = String(errorLine);
+        break;
+      }
+    }
+  }
+
+  let text = '';
+  for (let part of splitPlus(concatExpr)) {
+    part = part.trim();
+    const literal = leourlJsString(part);
+    if (literal !== null) {
+      text += literal;
+    } else if (part in values) {
+      text += values[part];
+    } else if (/^-?\d+(?:\.\d+)?$/.test(part)) {
+      text += String(Math.trunc(Number(part)));
+    } else if (part.includes('maxTouchPoints')) {
+      text += '1';
+    } else if (part.includes('userAgentData') || part.includes('webdriver')) {
+      text += '0';
+    } else {
+      return { field, value: null };
+    }
+  }
+
+  const hashTerm = (value, seed, prime) => {
+    let result = seed >>> 0;
+    for (let i = 0; i < value.length; i++) {
+      result = Math.imul(result ^ value.charCodeAt(i), prime) >>> 0;
+    }
+    return result.toString(16);
+  };
+  const digest = hashCalls.map(([, , seed, prime]) => hashTerm(text, seed, prime)).join('');
+  return { field, value: digest };
+}
+
+async function resolveLeourl(start, opts) {
+  const result = await resolveLeourlOnce(start, opts);
+  if (!result.ok && /bot check/i.test(result.error || '')) {
+    // The edge proxy rotates exit IPs; one flagged connection can fail at
+    // any step. A fresh landing session usually gets a clean exit.
+    debug('leourl: bot check, retrying with a fresh session');
+    await sleep(1000);
+    return resolveLeourlOnce(start, opts);
+  }
+  return result;
+}
+
+async function resolveLeourlOnce(start, opts) {
+  const trace = [{ hop: 1, url: start }];
+  const fail = (message) => ({ ok: false, url: null, steps: trace.length, trace, error: message });
+  const result = (final) => {
+    if (/^https?:\/\/files\.catbox\.moe\//i.test(final)) {
+      return fail('leourl returned the catbox placeholder: ' + final);
+    }
+    const out = { ok: true, url: final, via: 'leourl-web', steps: trace.length, trace };
+    try {
+      const payload = new URL(final).searchParams.get('start');
+      if (payload) out.start = payload;
+    } catch {}
+    return out;
+  };
+
+  jar.clear();
+  try {
+    const landing = await leourlFetch(start, '', opts);
+    let error = leourlPageError(landing, start);
+    if (error) return fail(error);
+    const token = formValue(landing.html || '', '_token');
+    const ref = formValue(landing.html || '', 'ref') || '';
+    if (!token) {
+      return fail(
+        'leourl landing page had no unlock form at ' +
+          start +
+          (landing.html ? ': ' + leourlText(landing.html) : ''),
+      );
+    }
+
+    const posted = await leourlPost(
+      start,
+      { _token: token, ref },
+      start,
+      new URL(start).origin,
+      opts,
+    );
+    if (posted.kind !== 'redirect') {
+      error = leourlPageError(posted, start);
+      return fail(error || `leourl landing POST failed: HTTP ${posted.status}`);
+    }
+    const shareUrl = posted.url;
+    const sidMatch = shareUrl.match(/\/s\/([^/?#]+)/);
+    if (!sidMatch) {
+      return fail('leourl landing POST did not return a share session: ' + shareUrl);
+    }
+    const sid = sidMatch[1];
+    leourlTrace(trace, shareUrl);
+
+    let { page, url: current } = await leourlFollow(shareUrl, start, opts, trace);
+
+    for (let step = 0; step < LEOURL_MAX_STEPS; step++) {
+      const body = page.html || '';
+      error = leourlPageError(page, current);
+      if (error) return fail(error);
+      let final = leourlFinalLink(body);
+      if (final) {
+        final = new URL(final, current).href;
+        leourlTrace(trace, final);
+        return result(final);
+      }
+
+      const form = leourlForm(body);
+      if (!form) {
+        return fail(
+          'leourl step page had no unlock form at ' +
+            current +
+            (body ? ': ' + leourlText(body) : ''),
+        );
+      }
+
+      const script = await leourlFetch(`https://leourl.com/c/${sid}`, current, opts);
+      if (script.status !== 200) {
+        return fail(`leourl fingerprint script failed: HTTP ${script.status}`);
+      }
+      const { field, value } = leourlFingerprint(script.html || '');
+      if (!field || !value) {
+        return fail('leourl fingerprint script could not be parsed');
+      }
+
+      const fields = { ...form.fields };
+      const data = { ...fields, d: 'ios' };
+      data[field] = value;
+
+      if ('human' in fields || 'cf-turnstile-response' in fields) {
+        const sitekey = body.match(SITEKEY_RE);
+        if (!sitekey) return fail('leourl step 1 page had no Turnstile sitekey');
+        const turnstile = await solveTurnstile(current, sitekey[1], null, opts);
+        if (!turnstile) {
+          return fail(
+            'leourl step 1 needs Turnstile; the local solver and resolvr API both failed',
+          );
+        }
+        data.human = '1';
+        data['cf-turnstile-response'] = turnstile;
+      } else {
+        const stamp = fields.ps || '';
+        let timestamp = Math.floor(Date.now() / 1000);
+        if (stamp.includes('.')) {
+          const parsed = Number(stamp.split('.')[0]);
+          if (Number.isFinite(parsed)) timestamp = parsed;
+        }
+        const leftMatch = body.match(/var\s+left\s*=\s*(\d+)/);
+        const left = leftMatch ? Number(leftMatch[1]) : 5;
+        const target = Math.max(Date.now() / 1000 + left, timestamp + left + 1);
+        const delay = Math.max(0, target - Date.now() / 1000);
+        debug('leourl wait:', delay.toFixed(1), 's');
+        await sleep(delay * 1000);
+      }
+
+      const action = new URL(form.action || current, current).href;
+      const stepPage = await leourlPost(action, data, current, new URL(current).origin, opts);
+      error = leourlPageError(stepPage, current);
+      if (error) return fail(error);
+      if (stepPage.kind === 'redirect') {
+        if (/[?&]e=/.test(stepPage.url)) {
+          return fail('leourl rejected the step form: ' + stepPage.url);
+        }
+        leourlTrace(trace, stepPage.url);
+        ({ page, url: current } = await leourlFollow(stepPage.url, current, opts, trace));
+        continue;
+      }
+
+      final = leourlFinalLink(stepPage.html || '');
+      if (final) {
+        final = new URL(final, current).href;
+        leourlTrace(trace, final);
+        return result(final);
+      }
+      return fail(
+        'leourl step returned no redirect at ' +
+          current +
+          (stepPage.html ? ': ' + leourlText(stepPage.html) : ''),
+      );
+    }
+
+    return fail(`leourl exceeded ${LEOURL_MAX_STEPS} steps`);
+  } catch (e) {
+    return fail(`leourl request failed: ${e.message}`);
   }
 }
 
@@ -2087,7 +2676,7 @@ async function resolveVplinkImpl(inputUrl, options = {}) {
   }
 
   if (isLeourl(start)) {
-    return { ok: false, url: null, steps: 0, trace: [{ hop: 1, url: start }], error: LEOURL_UNSUPPORTED };
+    return resolveLeourl(start, opts);
   }
 
   if (isLinkforgeUrl(start)) {
