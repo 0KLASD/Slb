@@ -987,6 +987,8 @@ def _leourl_page_error(resp, where: str) -> str | None:
 
 def _leourl_request(session, method: str, url: str, opts: dict, data=None,
                     referer: str = "", origin: str = ""):
+    # The hidden partner blog / step pages can be slow through the edge.
+    slow_opts = {**opts, "timeout": max(opts.get("timeout", 20.0), 30.0)}
     headers = {
         "User-Agent": LEOURL_UA,
         "Accept": (
@@ -1003,12 +1005,24 @@ def _leourl_request(session, method: str, url: str, opts: dict, data=None,
         "headers": headers,
         "proxies": _proxy_map(opts),
         "allow_redirects": False,
-        "timeout": _timeout(opts),
+        "timeout": _timeout(slow_opts),
     }
     if method == "POST":
         headers["Content-Type"] = "application/x-www-form-urlencoded"
         return session.post(url, data=data or {}, **kwargs)
-    return session.get(url, **kwargs)
+    # The edge proxy occasionally drops a connect or stalls on the first
+    # attempt; retry transient network errors a couple of times.
+    last_err = None
+    for attempt in range(3):
+        try:
+            return session.get(url, **kwargs)
+        except (requests.exceptions.Timeout,
+                requests.exceptions.ConnectionError,
+                requests.exceptions.SSLError) as exc:
+            last_err = exc
+            debug("leourl GET retry", attempt + 1, type(exc).__name__)
+            time.sleep(0.8 * (attempt + 1))
+    raise last_err
 
 
 def _leourl_follow(session, url: str, referer: str, opts: dict, trace: list[dict]):
@@ -1354,13 +1368,30 @@ def _leourl_fingerprint(script: str):
 
 
 def _resolve_leourl(start: str, opts: dict) -> dict:
-    result = _resolve_leourl_once(start, opts)
-    if not result.get("ok") and "bot check" in (result.get("error") or "").lower():
-        # The edge proxy rotates exit IPs; one flagged connection can fail at
-        # any step. A fresh landing session usually gets a clean exit.
-        debug("leourl: bot check, retrying with a fresh session")
-        time.sleep(1.0)
-        return _resolve_leourl_once(start, opts)
+    proxy = opts.get("proxy") or ""
+    variants = [opts]
+    if "edge-3" in proxy:
+        variants.append({**opts, "proxy": proxy.replace("edge-3", "edge-4")})
+    result = None
+    for idx, variant in enumerate(variants):
+        if idx:
+            debug("leourl: retrying via alternate edge proxy")
+            time.sleep(1.0)
+        result = _resolve_leourl_once(start, variant)
+        if result.get("ok"):
+            return result
+        if "bot check" in (result.get("error") or "").lower():
+            # The edge proxy rotates exit IPs; one flagged connection can fail
+            # at any step. A fresh landing session usually gets a clean exit.
+            debug("leourl: bot check, retrying with a fresh session")
+            time.sleep(1.0)
+            result = _resolve_leourl_once(start, variant)
+            if result.get("ok"):
+                return result
+            if "bot check" not in (result.get("error") or "").lower():
+                return result
+        else:
+            return result
     return result
 
 

@@ -2133,16 +2133,28 @@ async function leourlFetch(url, referer, opts) {
     ...(referer ? { Referer: referer } : {}),
     ...(jar.size ? { Cookie: cookieHeader() } : {}),
   };
-  const res = await fetch(url, {
-    headers,
-    redirect: 'manual',
-    signal: AbortSignal.timeout(opts.timeoutMs),
-  });
-  saveSetCookie(res.headers);
-  const loc = res.headers.get('location');
-  if (loc) return { kind: 'redirect', status: res.status, url: new URL(loc, url).href };
-  const html = await res.text();
-  return { kind: 'html', status: res.status, html };
+  // The edge proxy occasionally drops a connect or stalls on the first
+  // attempt; retry transient network errors a couple of times.
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(opts.timeoutMs),
+      });
+      saveSetCookie(res.headers);
+      const loc = res.headers.get('location');
+      if (loc) return { kind: 'redirect', status: res.status, url: new URL(loc, url).href };
+      const html = await res.text();
+      return { kind: 'html', status: res.status, html, url };
+    } catch (e) {
+      lastErr = e;
+      debug('leourl GET retry', attempt + 1, e.message);
+      await sleep(800 * (attempt + 1));
+    }
+  }
+  throw lastErr;
 }
 
 async function leourlPost(url, data, referer, origin, opts) {
@@ -2503,13 +2515,29 @@ function leourlFingerprint(script) {
 }
 
 async function resolveLeourl(start, opts) {
-  const result = await resolveLeourlOnce(start, opts);
+  let result = await resolveLeourlOnce(start, opts);
   if (!result.ok && /bot check/i.test(result.error || '')) {
     // The edge proxy rotates exit IPs; one flagged connection can fail at
     // any step. A fresh landing session usually gets a clean exit.
     debug('leourl: bot check, retrying with a fresh session');
     await sleep(1000);
-    return resolveLeourlOnce(start, opts);
+    result = await resolveLeourlOnce(start, opts);
+    if (!result.ok && /bot check/i.test(result.error || '') &&
+        opts.proxy && opts.proxy.includes('edge-3') && !process.env.VP_LEOURL_ALT) {
+      // The sibling edge often has a clean exit when edge-3 is flagged.
+      debug('leourl: still flagged, retrying via edge-4');
+      const altOpts = { ...opts, proxy: opts.proxy.replace('edge-3', 'edge-4') };
+      const altArgs = [...process.argv.slice(1)];
+      const pi = altArgs.indexOf('--proxy');
+      if (pi !== -1 && pi + 1 < altArgs.length) altArgs[pi + 1] = altOpts.proxy;
+      else altArgs.push('--proxy', altOpts.proxy);
+      const child = spawn(process.execPath, altArgs, {
+        stdio: 'inherit',
+        env: { ...process.env, VP_PROXY_APPLIED: '', VP_LEOURL_ALT: '1' },
+      });
+      const code = await new Promise((resolve) => child.on('exit', (c) => resolve(c ?? 1)));
+      process.exit(code);
+    }
   }
   return result;
 }
