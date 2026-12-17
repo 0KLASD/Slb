@@ -2114,6 +2114,9 @@ function leourlPageError(page, where) {
   const low = text.toLowerCase();
   if (page.status === 403 || page.status === 429 || low.includes('bot detected')) {
     const detail = leourlText(text) || `HTTP ${page.status}`;
+    if (page.status === 403 && low.includes('please open the link again')) {
+      return `leourl rejected the landing form at ${where} (HTTP 403, session token or proxy exit flagged; retry with --proxy): ${detail}`;
+    }
     return `leourl bot check at ${where}: ${detail}`;
   }
   if (/link (?:not found|has expired|is no longer available)/i.test(text)) {

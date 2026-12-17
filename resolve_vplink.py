@@ -978,6 +978,12 @@ def _leourl_page_error(resp, where: str) -> str | None:
     low = text.lower()
     if resp.status_code in (403, 429) or "bot detected" in low:
         detail = _leourl_text(text) or f"HTTP {resp.status_code}"
+        if resp.status_code == 403 and "please open the link again" in low:
+            return (
+                f"leourl rejected the landing form at {where} (HTTP 403, "
+                "session token or proxy exit flagged; retry with --proxy): "
+                + detail
+            )
         return f"leourl bot check at {where}: {detail}"
     if re.search(r"link (?:not found|has expired|is no longer available)", low):
         detail = _leourl_text(text) or f"HTTP {resp.status_code}"
