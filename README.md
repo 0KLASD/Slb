@@ -102,6 +102,34 @@ mid-flow the resolver retries once with a fresh landing session. `via` is
 `leourl-web`; the final page can be a Telegram bot deep link, and its `start`
 payload is included in JSON output.
 
+### linksflys.com links
+
+`https://blog.linksflys.com/<code>` (Linksflys, an AdLinkFly campaign) 302s to
+a rotating WordPress partner with `?sid=<original>&plan=N`, which sets
+`AppSession`, `ref<code>`, `alias`, `plan` and a `PHPSESSID` cookie:
+
+```
+GET  /<code>                     302 https://<partner>/?sid=...&plan=10
+GET  /?sid=...                   200 HTML: JS redirect to google.com/url
+GET  google.com/url?...          200 HTML: redirectUrl='https://<partner>/'
+GET  https://<partner>/          partner root; Continue click JS sets
+                                 user_step=1 and opens a plain article
+GET  <plain article> + user_step=1
+                                 200 step 2/3 countdown + Continue click
+GET  <article B>   + user_step=2 200 step 3/3 countdown + Continue click
+GET  https://blog.linksflys.com/<code>  (user_step cleared)
+                                 200 AdLinkFly ad page, 5s countdown
+POST /links/go   (#go-link CSRF + ad_form_data)
+                                 200 {"status":"success","url":"https://t.me/..."}
+```
+
+The partner rotates the article and the linksflys page timer is short, so
+both resolvers mirror the browser's cookie jar and client-side hops, wait
+each countdown, and POST the ad form (reloading it if its token went stale).
+`via` is `linksflys-web`; the destination is returned byte-for-byte (the
+catbox placeholder is rejected) and its Telegram `start` payload is included
+in JSON output.
+
 ### LinkForge links
 
 `https://url.shortners.workers.dev/<code>` (LinkForge) hides the target behind

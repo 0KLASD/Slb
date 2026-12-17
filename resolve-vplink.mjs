@@ -36,6 +36,11 @@
 // and recomputes each step's obfuscated device hash locally; the countdowns
 // make a run take roughly a minute.
 //
+// Linksflys links (https://blog.linksflys.com/<code>) land on a rotating
+// WordPress partner and walk three counted steps before an AdLinkFly ad page
+// whose POST /links/go answers with the Telegram deep link; the run takes
+// roughly a minute as well.
+//
 // Usage:
 //   node resolve-vplink.mjs https://vplink.in/HceiF
 //   node resolve-vplink.mjs https://vplink.in/HceiF --json
@@ -57,7 +62,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.7.1';
+const VERSION = '1.8.0';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -2655,6 +2660,400 @@ async function resolveLeourlOnce(start, opts) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// linksflys.com: a three-step WordPress unlock, then an AdLinkFly ad page
+// ---------------------------------------------------------------------------
+//
+// https://blog.linksflys.com/<code>
+//   -> 302 https://<partner>/?sid=<original>&plan=N   (sets AppSession,
+//      ref<code> and partner cookies)
+//   -> HTML: window.location.href = "https://www.google.com/url?...&url=partner"
+//   -> partner root; its Continue click JS sets user_step=1 and navigates to
+//      a plain article; mirror the click (cookie + GET) to get step 2/3
+//   -> counted step 2/3, Continue click sets user_step=2 -> step 3/3
+//   -> step 3/3, Continue click deletes user_step and redirects back to
+//      https://blog.linksflys.com/<code>
+//   -> linksflys ad page: countdown from app_vars.counter_value, then
+//      POST /links/go with the #go-link hidden inputs (CSRF token +
+//      ad_form_data) returns {"status":"success","url":"https://t.me/..."}.
+const LINKSFLYS_HOSTS = new Set(['linksflys.com', 'blog.linksflys.com']);
+const LINKSFLYS_MAX_STEPS = 8;
+
+function isLinksflys(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return LINKSFLYS_HOSTS.has(host) || host.endsWith('.linksflys.com');
+  } catch {
+    return false;
+  }
+}
+
+function linksflysTrace(trace, url) {
+  if (!url) return;
+  if (trace.length && trace[trace.length - 1].url === url) return;
+  trace.push({ hop: trace.length + 1, url });
+}
+
+function linksflysJump(html, current) {
+  // Google's /url interstitial has a `location.replace("about:blank")` that
+  // only fires for `/.*?gsc=1`; the real destination is the `redirectUrl=`
+  // passed to google.navigateTo. Prefer that, then the ordinary location
+  // assignments and a meta refresh.
+  const cands = [];
+  for (const re of [
+    /redirectUrl\s*=\s*["']([^"']+)["']/gi,
+    /(?:window|document|top)\.location(?:\.href)?\s*=\s*["']([^"']+)["']/gi,
+    /location\.(?:assign|replace)\(\s*["']([^"']+)["']/gi,
+  ]) {
+    for (const m of html.matchAll(re)) cands.push(m[1].replace(/\\\//g, '/').trim());
+  }
+  const meta = html.match(
+    /<meta[^>]*http-equiv=["']refresh["'][^>]*content=["'][^"';]*;\s*url=([^"'>\s]+)/i,
+  );
+  if (meta) cands.push(meta[1].replace(/\\\//g, '/'));
+  for (const c of cands) {
+    if (!c) continue;
+    const low = c.toLowerCase();
+    if (low.startsWith('about:') || low.startsWith('javascript:')) continue;
+    let nxt;
+    try {
+      nxt = new URL(c, current).href;
+    } catch {
+      continue;
+    }
+    try {
+      const host = new URL(nxt).hostname.toLowerCase();
+      if (LINKSFLYS_HOSTS.has(host) && host !== 'blog.linksflys.com') continue;
+    } catch {}
+    return nxt;
+  }
+  return null;
+}
+
+function linksflysContinueTarget(html) {
+  let m = html.match(
+    /setCookiee\(\s*["']user_step["']\s*,\s*["'](\d+)["']\s*,\s*\d+\s*\)\s*;\s*window\.location\.href\s*=\s*["']([^"']+)["']/i,
+  );
+  if (!m) {
+    m = html.match(
+      /setCookiee\(\s*["']user_step["']\s*,\s*["'](\d+)["'][^;]*;[^;]*window\.location\.href\s*=\s*["']([^"']+)["']/i,
+    );
+  }
+  if (!m) return null;
+  return { step: m[1], target: m[2].replace(/\\\//g, '/') };
+}
+
+function linksflysStep(html) {
+  let m = html.match(/You are currently on step\s*<[^>]*>\s*(\d+)\s*\/\s*(\d+)\s*</i);
+  if (!m) m = html.match(/You are currently on step\s+(\d+)\s*\/\s*(\d+)/i);
+  if (!m) return null;
+  const dur = html.match(/var\s+countdownDuration\s*=\s*(\d+)/);
+  return {
+    cur: Number(m[1]),
+    total: Number(m[2]),
+    duration: dur ? Number(dur[1]) : 0,
+    next: linksflysJump(html, ''),
+  };
+}
+
+function linksflysAdForm(html) {
+  const form = html.match(
+    /<form[^>]*id=["']go-link["'][^>]*action=["']([^"']+)["'][^>]*>([\s\S]*?)<\/form>/i,
+  );
+  if (!form) return null;
+  const fields = [];
+  for (const tag of form[2].match(/<input[^>]*>/gi) || []) {
+    const nm = tag.match(/name=["']([^"']+)["']/i);
+    const val = tag.match(/value=["']([^"']*)["']/i);
+    if (nm) fields.push([nm[1], val ? val[1] : '']);
+  }
+  if (!fields.length) return null;
+  return { action: form[1], fields };
+}
+
+function linksflysCounter(html) {
+  let m = html.match(/counter_value["']?\s*[:=]\s*["']?(\d+)/);
+  if (m) return Number(m[1]);
+  m = html.match(/<span[^>]*id=["']timer["'][^>]*>\s*(\d+)/i);
+  return m ? Number(m[1]) : 5;
+}
+
+async function linksflysFetch(url, referer, opts) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= opts.retry5xx + 1; attempt++) {
+    try {
+      const headers = {
+        'User-Agent': UA,
+        Accept:
+          'text/html,application/xhtml+xml,application/xml;q=0.9,' +
+          'image/avif,image/webp,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+        ...(referer ? { Referer: referer } : {}),
+        ...(jar.size ? { Cookie: cookieHeader() } : {}),
+      };
+      const res = await fetch(url, {
+        headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(opts.timeoutMs),
+      });
+      saveSetCookie(res.headers);
+      const loc = res.headers.get('location');
+      if (loc) return { kind: 'redirect', status: res.status, url: new URL(loc, url).href };
+      const html = await res.text();
+      return { kind: 'html', status: res.status, html, url };
+    } catch (e) {
+      lastErr = e;
+      await sleep(800 * (attempt + 1));
+    }
+  }
+  throw lastErr || new Error('fetch failed: ' + url);
+}
+
+async function linksflysPost(url, data, referer, origin, opts) {
+  const headers = {
+    'User-Agent': UA,
+    Accept: 'application/json, text/javascript, */*; q=0.01',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Content-Type': 'application/x-www-form-urlencoded',
+    ...(referer ? { Referer: referer } : {}),
+    ...(origin ? { Origin: origin } : {}),
+    'X-Requested-With': 'XMLHttpRequest',
+    ...(jar.size ? { Cookie: cookieHeader() } : {}),
+  };
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: new URLSearchParams(data).toString(),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(opts.timeoutMs),
+  });
+  saveSetCookie(res.headers);
+  const loc = res.headers.get('location');
+  if (loc) return { kind: 'redirect', status: res.status, url: new URL(loc, url).href };
+  const html = await res.text();
+  return { kind: 'html', status: res.status, html };
+}
+
+async function resolveLinksflys(start, opts) {
+  const trace = [{ hop: 1, url: start }];
+  const fail = (message) => ({ ok: false, url: null, steps: trace.length, trace, error: message });
+  const result = (final, via = 'linksflys-web') => {
+    if (/^https?:\/\/files\.catbox\.moe\//i.test(final)) {
+      return fail('linksflys returned the catbox placeholder: ' + final);
+    }
+    const out = { ok: true, url: final, via, steps: trace.length, trace };
+    try {
+      const payload = new URL(final).searchParams.get('start');
+      if (payload) out.start = payload;
+    } catch {}
+    return out;
+  };
+
+  jar.clear();
+  try {
+    let page = await linksflysFetch(start, '', opts);
+    for (let i = 0; i < 4 && page.kind === 'redirect'; i++) {
+      linksflysTrace(trace, page.url);
+      page = await linksflysFetch(page.url, page.url, opts);
+    }
+    if (page.kind === 'redirect') linksflysTrace(trace, page.url);
+
+    const startHost = new URL(start).hostname.toLowerCase();
+
+    // Phase 1: partner landing -> google.com/url -> partner root -> click
+    // its Continue script so user_step is seeded before the article loads.
+    for (let i = 0; i < LINKSFLYS_MAX_STEPS; i++) {
+      if (page.kind !== 'html') break;
+      const html = page.html;
+      if (isAntibot(html)) return fail('linksflys antibot page at ' + start);
+      if (isCloudflareChallenge(html)) return fail('linksflys Cloudflare challenge at ' + start);
+      if (linksflysStep(html) || linksflysAdForm(html)) break;
+      const curUrl = page.url || start;
+      // The partner root carries both the click script (setCookiee +
+      // window.location.href to the same article) and that script's
+      // redirect. Prefer the click: seed user_step *before* requesting the
+      // article so the partner counts it.
+      const cont = linksflysContinueTarget(html);
+      if (cont) {
+        let target;
+        try { target = new URL(cont.target, curUrl).href; } catch { target = null; }
+        if (target && /^https?:\/\//i.test(target)) {
+          jar.set('user_step', cont.step);
+          linksflysTrace(trace, target);
+          page = await linksflysFetch(target, curUrl, opts);
+          continue;
+        }
+      }
+      const nxt = linksflysJump(html, curUrl);
+      if (nxt) {
+        linksflysTrace(trace, nxt);
+        page = await linksflysFetch(nxt, curUrl, opts);
+        continue;
+      }
+      // Partner root without a client redirect: follow its first article.
+      let cur;
+      try { cur = new URL(curUrl); } catch { break; }
+      const base = `${cur.protocol}//${cur.host}`;
+      let article = null;
+      for (const m of html.matchAll(/href=["']([^"']+)["']/gi)) {
+        const u = new URL(m[1], base + '/');
+        if (u.hostname.toLowerCase() !== startHost) continue;
+        const path = u.pathname.replace(/^\/+|\/+$/g, '');
+        if (!path || path.includes('/')) continue;
+        const low = path.toLowerCase();
+        if (['wp-', 'admin', 'feed', 'comments', 'page', 'category', 'author',
+             'contact', 'privacy', 'terms', 'disclaimer', 'random-post']
+          .some((k) => low.startsWith(k))) continue;
+        article = u.href;
+        break;
+      }
+      if (!article) break;
+      // The root page's click JS is only injected on some sessions; seed
+      // user_step=1 and request the article so the partner counts it.
+      jar.set('user_step', '1');
+      linksflysTrace(trace, article);
+      page = await linksflysFetch(article, curUrl, opts);
+    }
+
+    // Phase 2: walk the counted steps until linksflys' ad page comes back.
+    let stepsDone = 0;
+    let ad = null;
+    let fresh = false;
+    const seenInPhase = new Set();
+    while (stepsDone < LINKSFLYS_MAX_STEPS) {
+      if (page.kind !== 'html') return fail('linksflys redirect loop at ' + page.url);
+      const html = page.html;
+      ad = linksflysAdForm(html);
+      if (ad) break;
+      const step = linksflysStep(html);
+      if (!step) {
+        // The partner may bounce back to linksflys' landing URL (302 to the
+        // partner with a fresh session) instead of the ad page; follow it
+        // once, then redo the partner pass.
+        const here = page.url || '';
+        const landing = /blog\.linksflys\.com\//i.test(here) && !fresh;
+        if (landing) {
+          fresh = true;
+          jar.clear();
+          page = await linksflysFetch(start, '', opts);
+          for (let r = 0; r < 6 && page.kind === 'redirect'; r++) {
+            linksflysTrace(trace, page.url);
+            page = await linksflysFetch(page.url, page.url, opts);
+          }
+          // redo the partner navigation inline
+          let pass = 0;
+          while (pass < LINKSFLYS_MAX_STEPS && page.kind === 'html') {
+            const h = page.html;
+            if (linksflysStep(h) || linksflysAdForm(h)) break;
+            const cont = linksflysContinueTarget(h);
+            if (cont) {
+              let target;
+              try { target = new URL(cont.target, page.url || start).href; } catch { break; }
+              jar.set('user_step', cont.step);
+              linksflysTrace(trace, target);
+              page = await linksflysFetch(target, page.url || start, opts);
+              pass++;
+              continue;
+            }
+            const nxt = linksflysJump(h, page.url || start);
+            if (nxt) {
+              linksflysTrace(trace, nxt);
+              page = await linksflysFetch(nxt, page.url || start, opts);
+              pass++;
+              continue;
+            }
+            break;
+          }
+          continue;
+        }
+        return fail('linksflys page had no unlock step' + (page.url ? ' at ' + page.url : ''));
+      }
+      if (!step.next) step.next = linksflysJump(html, page.url || start);
+      debug('linksflys step', step.cur + '/' + step.total, 'wait', step.duration,
+            's ->', step.next);
+      if (opts.autoWait !== false && step.duration > 0) await sleep((step.duration + 0.4) * 1000);
+      if (!step.next) return fail('linksflys step page had no redirect');
+      if (isLinksflys(step.next)) jar.delete('user_step');
+      else jar.set('user_step', String(step.cur));
+      linksflysTrace(trace, step.next);
+      page = await linksflysFetch(step.next, page.url || start, opts);
+      // linksflys' landing path can 302 again; follow redirects and the
+      // partner's own JS/Continue hops until the ad page appears.
+      let hop = 0;
+      while (hop < 12 && page.kind === 'redirect') {
+        linksflysTrace(trace, page.url);
+        page = await linksflysFetch(page.url, start, opts);
+        hop++;
+      }
+      if (page.kind === 'html' && !linksflysAdForm(page.html) && !linksflysStep(page.html)) {
+        const h2 = page.html;
+        const c2 = linksflysContinueTarget(h2);
+        if (c2) {
+          let target;
+          try { target = new URL(c2.target, page.url || start).href; } catch { target = null; }
+          if (target) {
+            jar.set('user_step', c2.step);
+            linksflysTrace(trace, target);
+            page = await linksflysFetch(target, page.url || start, opts);
+            hop++;
+          }
+        } else {
+          const n2 = linksflysJump(h2, page.url || start);
+          if (n2) {
+            linksflysTrace(trace, n2);
+            page = await linksflysFetch(n2, page.url || start, opts);
+            hop++;
+          }
+        }
+      }
+      stepsDone++;
+    }
+
+    if (!ad || page.kind !== 'html') {
+      return fail('linksflys final page had no go form' +
+        (page.url ? ' at ' + page.url : ''));
+    }
+    const html = page.html;
+    const ref = page.url || start;
+    let counter = linksflysCounter(html);
+    debug('linksflys ad countdown:', counter, 's');
+    if (opts.autoWait !== false && counter > 0) await sleep((counter + 0.6) * 1000);
+
+    let actionUrl = new URL(ad.action, ref).href;
+    let data = Object.fromEntries(ad.fields);
+    let final = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const posted = await linksflysPost(actionUrl, data, ref, new URL(ref).origin, opts);
+      const body = posted.html || '';
+      try {
+        const payload = JSON.parse(body);
+        final = payload && payload.url ? payload.url : null;
+        if (!final) debug('linksflys go link:', payload && payload.message);
+      } catch {
+        const m = body.match(/https?:\/\/[^\s"'<>]+/);
+        final = m ? m[0].replace(/\\\//g, '/') : null;
+      }
+      if (final) break;
+      if (attempt < 2) {
+        page = await linksflysFetch(start, ref, opts);
+        if (page.kind !== 'html') return fail('linksflys ad page did not reload');
+        ad = linksflysAdForm(page.html);
+        if (!ad) return fail('linksflys ad page reloaded without a go form');
+        actionUrl = new URL(ad.action, page.url || start).href;
+        data = Object.fromEntries(ad.fields);
+        counter = linksflysCounter(page.html);
+        debug('linksflys ad reloaded, countdown:', counter, 's');
+        if (opts.autoWait !== false && counter > 0) await sleep((counter + 0.6) * 1000);
+      }
+    }
+    if (!final) return fail('linksflys go link returned no destination');
+    linksflysTrace(trace, final);
+    return result(final);
+  } catch (e) {
+    return fail(`linksflys request failed: ${e.message}`);
+  }
+}
+
 async function resolveVplinkImpl(inputUrl, options = {}) {
   const opts = { ...DEFAULTS, ...options };
   const start = inputUrl.startsWith('http') ? inputUrl : `https://${inputUrl}`;
@@ -2681,6 +3080,10 @@ async function resolveVplinkImpl(inputUrl, options = {}) {
 
   if (isLeourl(start)) {
     return resolveLeourl(start, opts);
+  }
+
+  if (isLinksflys(start)) {
+    return resolveLinksflys(start, opts);
   }
 
   if (isLinkforgeUrl(start)) {
@@ -2991,7 +3394,32 @@ Example:
   for (const url of urls) {
     jar.clear();
     const started = Date.now();
-    const res = await resolveVplink(url, opts);
+    let res = await resolveVplink(url, opts);
+    if (
+      res && !res.ok &&
+      /VPN Detected/i.test(res.error || '') &&
+      isLinksflys(url) &&
+      opts.proxy && opts.proxy.includes('edge-3') &&
+      !process.env.VP_LINKSFLYS_ALT
+    ) {
+      // The partner flags some bringyour edge exits; retry once through the
+      // sibling edge-4 by re-execing with the alternate proxy.
+      debug('linksflys: VPN Detected, retrying via edge-4');
+      const altOpts = { ...opts, proxy: opts.proxy.replace('edge-3', 'edge-4') };
+      const args = [...process.argv.slice(1)];
+      const pi = args.indexOf('--proxy');
+      if (pi !== -1 && pi + 1 < args.length) args[pi + 1] = altOpts.proxy;
+      else args.push('--proxy', altOpts.proxy);
+      const child = spawn(process.execPath, args, {
+        stdio: ['ignore', 'pipe', 'inherit'],
+        env: { ...process.env, VP_PROXY_APPLIED: '', VP_LINKSFLYS_ALT: '1' },
+      });
+      let out = '';
+      child.stdout.on('data', (d) => { out += d; });
+      const code = await new Promise((resolve) => child.on('exit', (c) => resolve(c ?? 1)));
+      if (out) process.stdout.write(out);
+      process.exit(code);
+    }
     const duration = ((Date.now() - started) / 1000).toFixed(1) + 's';
     results.push({ input: url, ...res, duration });
   }

@@ -49,6 +49,11 @@ iPhone web flow, solves the first step's Turnstile with the local solver, and
 recomputes each step's obfuscated device hash locally; the countdowns make a
 run take roughly a minute.
 
+Linksflys links (https://blog.linksflys.com/<code>) land on a rotating
+WordPress partner and walk three counted steps before an AdLinkFly ad page
+whose POST /links/go answers with the Telegram deep link; the run takes
+roughly a minute as well.
+
 Usage:
     python3 resolve_vplink.py                  # prompts for a URL
     python3 resolve_vplink.py https://vplink.in/HceiF
@@ -87,7 +92,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.7.1"
+VERSION = "1.8.0"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -1524,6 +1529,444 @@ def _resolve_leourl_once(start: str, opts: dict) -> dict:
         return fail("leourl exceeded %s steps" % LEOURL_MAX_STEPS)
     except Exception as exc:
         return fail(f"leourl request failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# linksflys.com: a three-step WordPress unlock, then an AdLinkFly ad page
+# ---------------------------------------------------------------------------
+#
+# https://blog.linksflys.com/<code>
+#   -> 302 https://<partner>/?sid=<original>&plan=N   (sets AppSession,
+#      ref<code> and partner cookies)
+#   -> HTML: window.location.href = "https://www.google.com/url?...&url=partner"
+#   -> partner root (HTML: window.location.href = "<article A>")
+#   -> article A, user_step=1, countdown, click -> partner article B
+#   -> article B, user_step=2, countdown, click -> deletes user_step and
+#      redirects back to https://blog.linksflys.com/<code>
+#   -> linksflys ad page: countdown from app_vars.counter_value, then
+#      POST /links/go with the #go-link hidden inputs (CSRF token +
+#      ad_form_data) returns {"status":"success","url":"https://t.me/..."}.
+#
+# The partner rotates the article and the linksflys page has a short timer,
+# so the whole flow is mirrored with the browser UA, the same cookie jar, and
+# the page's own redirects/countdowns.
+
+LINKSFLYS_HOSTS = ("linksflys.com", "blog.linksflys.com")
+LINKSFLYS_MAX_STEPS = 8
+
+
+def _is_linksflys(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in LINKSFLYS_HOSTS or host.endswith(".linksflys.com")
+
+
+def _linksflys_request(method: str, url: str, opts: dict, data=None,
+                       referer: str = "", origin: str = "",
+                       xhr: bool = False, session=None, retries=None):
+    headers = {
+        "User-Agent": UA,
+        "Accept": (
+            "text/html,application/xhtml+xml,application/xml;q=0.9,"
+            "image/avif,image/webp,*/*;q=0.8"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if referer:
+        headers["Referer"] = referer
+    if origin:
+        headers["Origin"] = origin
+    if xhr:
+        headers["X-Requested-With"] = "XMLHttpRequest"
+        headers["Accept"] = "application/json, text/javascript, */*; q=0.01"
+    if method == "POST":
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    if jar:
+        headers["Cookie"] = cookie_header()
+
+    last_err = None
+    tries = (opts["retry_5xx"] + 2) if retries is None else retries
+    for attempt in range(tries):
+        try:
+            if session is not None and method == "POST":
+                resp = session.post(
+                    url, data=data or {}, headers=headers,
+                    proxies=_proxy_map(opts), allow_redirects=False,
+                    timeout=_timeout(opts),
+                )
+            elif session is not None:
+                resp = session.get(
+                    url, headers=headers, proxies=_proxy_map(opts),
+                    allow_redirects=False, timeout=_timeout(opts),
+                )
+            else:
+                req = requests.Request(method, url, headers=headers,
+                                       data=data or {})
+                with requests.Session() as fresh:
+                    resp = fresh.send(
+                        req.prepare(), proxies=_proxy_map(opts),
+                        allow_redirects=False, timeout=_timeout(opts),
+                    )
+            save_set_cookie(resp)
+            loc = resp.headers.get("Location")
+            if loc:
+                return {
+                    "kind": "redirect",
+                    "status": resp.status_code,
+                    "url": urljoin(url, loc),
+                    "html": "",
+                    "headers": resp.headers,
+                }
+            if resp.encoding is None:
+                resp.encoding = "utf-8"
+            html = resp.text or ""
+            return {
+                "kind": "html",
+                "status": resp.status_code,
+                "html": html,
+                "url": url,
+                "headers": resp.headers,
+            }
+        except Exception as exc:  # requests.RequestException and friends
+            last_err = exc
+            time.sleep(0.8 * (attempt + 1))
+    raise last_err or RuntimeError("linksflys request failed: " + url)
+
+
+def _linksflys_trace(trace: list[dict], url: str) -> None:
+    if not url:
+        return
+    if trace and trace[-1].get("url") == url:
+        return
+    trace.append({"hop": len(trace) + 1, "url": url})
+
+
+def _linksflys_jump(html: str, current: str):
+    """Next client-side destination on an unlock page, or None.
+
+    Handles `window.location.href = "..."` / `location.replace(...)`, and
+    the partner root's `<script>window.location.href = ...</script>`.
+    """
+    # Google's /url interstitial has a `location.replace("about:blank")` that
+    # only fires for `/.*?gsc=1`; the real destination is the
+    # `redirectUrl='...'` assigned to google.navigateTo. Prefer that, then the
+    # ordinary window.location assignments.
+    cands = []
+    for pat in (
+        r"""redirectUrl\s*=\s*["']([^"']+)["']""",
+        r"""(?:window|document|top)\.location(?:\.href)?\s*=\s*["']([^"']+)["']""",
+        r"""location\.(?:assign|replace)\(\s*["']([^"']+)["']""",
+    ):
+        for mm in re.finditer(pat, html, re.I):
+            cands.append(mm.group(1).replace("\\/", "/").strip())
+    meta = re.search(
+        r"""<meta[^>]*http-equiv=["']refresh["'][^>]*content=["'][^"';]*;\s*url=([^"'>\s]+)""",
+        html, re.I,
+    )
+    if meta:
+        cands.append(meta.group(1).replace("\\/", "/"))
+    nxt = ""
+    for c in cands:
+        if not c:
+            continue
+        low = c.lower()
+        if low.startswith("about:") or low.startswith("javascript:"):
+            continue
+        nxt = c
+        break
+    if not nxt:
+        return None
+    nxt = urljoin(current, nxt)
+    if _is_linksflys(nxt) and "blog." not in nxt:
+        return None
+    return nxt
+
+
+def _linksflys_continue_target(html: str):
+    """(user_step, next_url) from a partner page's Continue click JS."""
+    m = re.search(
+        r"""setCookiee\(\s*["']user_step["']\s*,\s*["'](\d+)["']\s*,\s*\d+\s*\)\s*;\s*window\.location\.href\s*=\s*["']([^"']+)["']""",
+        html, re.I | re.S,
+    )
+    if not m:
+        m = re.search(
+            r"""setCookiee\(\s*["']user_step["']\s*,\s*["'](\d+)["'][^;]*;[^;]*window\.location\.href\s*=\s*["']([^"']+)["']""",
+            html, re.I | re.S,
+        )
+    if not m:
+        return None
+    return m.group(1), m.group(2).replace("\\/", "/")
+
+
+def _linksflys_step(html: str):
+    """(current_step, total_steps, duration_s, next_url) on a partner page."""
+    step = re.search(
+        r"You are currently on step\s*<[^>]*>\s*(\d+)\s*/\s*(\d+)\s*<", html, re.I
+    )
+    if not step:
+        step = re.search(r"You are currently on step\s+(\d+)\s*/\s*(\d+)", html, re.I)
+    dur = re.search(r"""var\s+countdownDuration\s*=\s*(\d+)""", html)
+    nxt = _linksflys_jump(html, "")
+    if not step:
+        return None
+    return int(step.group(1)), int(step.group(2)), (int(dur.group(1)) if dur else 0), nxt
+
+
+def _linksflys_ad_form(html: str):
+    """Return (action, [ {name: value}, ... ]) for the AdLinkFly go form."""
+    form = re.search(
+        r"""<form[^>]*id=["']go-link["'][^>]*action=["']([^"']+)["'][^>]*>(.*?)</form>""",
+        html, re.I | re.S,
+    )
+    if not form:
+        return None
+    fields = []
+    for m in re.finditer(r"""<input[^>]*>""", form.group(2), re.I):
+        tag = m.group(0)
+        nm = re.search(r"""name=["']([^"']+)["']""", tag, re.I)
+        val = re.search(r"""value=["']([^"']*)["']""", tag, re.I)
+        if nm:
+            fields.append((nm.group(1), val.group(1) if val else ""))
+    if not fields:
+        return None
+    return form.group(1), fields
+
+
+def _linksflys_counter(html: str) -> int:
+    m = re.search(r"""counter_value["']?\s*[:=]\s*["']?(\d+)""", html)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"""<span[^>]*id=["']timer["'][^>]*>\s*(\d+)""", html, re.I)
+    return int(m.group(1)) if m else 5
+
+
+def _linksflys_proxy_variants(opts: dict):
+    """Default proxy first, then the same edge with edge-4 substituted.
+
+    The bringyour edge rotates exit IPs; one exit can be flagged by the
+    partner while the sibling edge passes.
+    """
+    proxy = opts.get("proxy")
+    variants = [opts]
+    if proxy and "edge-3" in proxy:
+        alt = proxy.replace("edge-3", "edge-4")
+        variants.append({**opts, "proxy": alt})
+    return variants
+
+
+def _resolve_linksflys(start: str, opts: dict) -> dict:
+    last = None
+    for attempt, variant in enumerate(_linksflys_proxy_variants(opts)):
+        if attempt:
+            debug("linksflys: retrying via alternate edge proxy")
+            time.sleep(1.0)
+        last = _resolve_linksflys_once(start, variant)
+        if last.get("ok"):
+            return last
+        if "VPN Detected" not in (last.get("error") or ""):
+            return last
+    return last
+
+
+def _resolve_linksflys_once(start: str, opts: dict) -> dict:
+    trace = [{"hop": 1, "url": start}]
+    session = requests.Session()
+
+    def fail(message: str) -> dict:
+        return {"ok": False, "url": None, "steps": len(trace), "trace": trace,
+                "error": message}
+
+    def result(final: str, via: str = "linksflys-web") -> dict:
+        if CATBOX_RE.match(final):
+            return fail("linksflys returned the catbox placeholder: " + final)
+        out = {"ok": True, "url": final, "via": via, "steps": len(trace),
+               "trace": trace}
+        payload = _telegram_start(final)
+        if payload:
+            out["start"] = payload
+        return out
+
+    try:
+        clear_jar()
+        page = _linksflys_request("GET", start, opts, session=session)
+        for _ in range(4):
+            if page["kind"] != "redirect":
+                break
+            _linksflys_trace(trace, page["url"])
+            page = _linksflys_request("GET", page["url"], opts, session=session,
+                                      referer=page["url"])
+        if page["kind"] == "redirect":
+            _linksflys_trace(trace, page["url"])
+
+        # Phase 1: partner landing -> JS redirect (often through
+        # google.com/url) -> partner root -> its JS redirect to a plain
+        # article. A plain article has no counter: its "Continue" click JS
+        # sets user_step and navigates to the first counted page. Mirror that
+        # click (cookie + GET) so the partner renders the counted steps.
+        start_host = (urlparse(start).hostname or "").lower()
+        for _ in range(LINKSFLYS_MAX_STEPS):
+            if page["kind"] != "html":
+                break
+            html = page["html"]
+            if page.get("status") == 403 and (urlparse(page.get("url", "")).hostname or "").lower() != start_host:
+                debug("linksflys partner 403 at", page.get("url"), "retrying via google")
+                # The partner issued a 403 when the google hop didn't set all
+                # cookies; re-hit the previous URL once with the same jar.
+                page = _linksflys_request("GET", page.get("url"), opts, session=session,
+                                          referer=page.get("url"))
+                html = page["html"]
+            if is_antibot(html):
+                return fail("linksflys antibot page at " + page.get("url", start))
+            if is_cloudflare_challenge(html):
+                return fail("linksflys Cloudflare challenge at " + page.get("url", start))
+            if _linksflys_step(html) or _linksflys_ad_form(html):
+                break
+            # Plain partner pages carry the Continue click script
+            # (setCookiee user_step + window.location.href). Seed the cookie
+            # before requesting the target so the partner renders a counted
+            # step; don't follow the script's href alone, since an uncounted
+            # article would just chain to another uncounted article.
+            cont = _linksflys_continue_target(html)
+            if cont:
+                step_val, target = cont
+                if urlparse(target).netloc.lower() != start_host:
+                    target = urljoin(page.get("url", start), target)
+                jar["user_step"] = step_val
+                _linksflys_trace(trace, target)
+                page = _linksflys_request("GET", target, opts, session=session,
+                                          referer=page.get("url", start))
+                continue
+            nxt = _linksflys_jump(html, page.get("url", start))
+            if nxt:
+                _linksflys_trace(trace, nxt)
+                page = _linksflys_request("GET", nxt, opts, session=session,
+                                          referer=page.get("url", start))
+                continue
+            # No JS redirect: the partner's root page without its click
+            # script (it is only injected when the session has the right
+            # cookies/UA). Pick its first article, click Continue there, and
+            # let the next pass follow the script's redirect with user_step.
+            cur_parsed = urlparse(page.get("url", start))
+            if (cur_parsed.hostname or "").lower() != start_host:
+                base = f"{cur_parsed.scheme}://{cur_parsed.netloc}"
+                article = None
+                for href in re.findall(r"""href=["']([^"']+)["']""", html, re.I):
+                    u = urljoin(base + "/", href)
+                    up = urlparse(u)
+                    if (up.hostname or "").lower() != start_host:
+                        continue
+                    path = up.path.strip("/")
+                    if not path or "/" in path:
+                        continue
+                    low = path.lower()
+                    if any(low.startswith(k) for k in (
+                        "wp-", "admin", "feed", "comments", "page",
+                        "category", "author", "contact", "privacy",
+                        "terms", "disclaimer", "random-post",
+                    )):
+                        continue
+                    article = u
+                    break
+                if not article:
+                    break
+                jar["user_step"] = "1"
+                _linksflys_trace(trace, article)
+                page = _linksflys_request("GET", article, opts, session=session,
+                                          referer=page.get("url", start))
+                continue
+            break
+
+        # Walk the counted steps. Each Continue script sets
+        # user_step=<current step> and redirects; the last step deletes it.
+        steps_done = 0
+        while steps_done < LINKSFLYS_MAX_STEPS:
+            if page["kind"] != "html":
+                return fail("linksflys redirect loop at " + str(page.get("url")))
+            html = page["html"]
+            if _linksflys_ad_form(html):
+                break
+            step = _linksflys_step(html)
+            if not step:
+                return fail("linksflys page had no unlock step at " +
+                            page.get("url", ""))
+            cur_step, total, duration, nxt = step
+            debug("linksflys step", cur_step, "/", total, "wait", duration,
+                  "s ->", nxt)
+            if opts.get("auto_wait", True) and duration > 0:
+                time.sleep(duration + 0.4)
+            current_url = page.get("url", start)
+            if not nxt:
+                return fail("linksflys step page had no redirect at " + current_url)
+            if _is_linksflys(nxt):
+                jar.pop("user_step", None)
+            else:
+                jar["user_step"] = str(cur_step)
+            _linksflys_trace(trace, nxt)
+            page = _linksflys_request("GET", nxt, opts, session=session,
+                                      referer=current_url)
+            steps_done += 1
+
+        html = page["html"]
+        ad = _linksflys_ad_form(html)
+        if not ad:
+            if page["kind"] == "redirect":
+                return fail("linksflys ad page redirected to " + page["url"])
+            return fail("linksflys final page had no go form at " +
+                        page.get("url", str(start)))
+        action, fields = ad
+        counter = _linksflys_counter(html)
+        debug("linksflys ad countdown:", counter, "s")
+        if opts.get("auto_wait", True) and counter > 0:
+            time.sleep(counter + 0.6)
+
+        action_url = urljoin(page.get("url", start), action)
+        data = {name: value for name, value in fields}
+        final = None
+        # The form token is short-lived; if the countdown made it stale, the
+        # POST answers "Bad Request." and reloading the ad page yields a
+        # fresh form (with its own timer).
+        for attempt in range(3):
+            posted = _linksflys_request(
+                "POST", action_url, opts, data=data,
+                referer=page.get("url", start),
+                origin=f"{urlparse(page.get('url', start)).scheme}://"
+                       f"{urlparse(page.get('url', start)).netloc}",
+                xhr=True, session=session,
+            )
+            body = posted.get("html") or ""
+            try:
+                import json as _json
+                payload = _json.loads(body)
+                if isinstance(payload, dict):
+                    final = payload.get("url") or None
+                    if not final:
+                        debug("linksflys go link:", payload.get("message"))
+            except Exception:
+                m = re.search(r"""https?://[^\s"'<>]+""", body)
+                final = m.group(0).replace("\\/", "/") if m else None
+            if final:
+                break
+            if attempt < 2:
+                page = _linksflys_request("GET", start, opts, session=session,
+                                          referer=page.get("url", start))
+                if page["kind"] != "html":
+                    return fail("linksflys ad page did not reload: " + page.get("url", ""))
+                html = page["html"]
+                ad = _linksflys_ad_form(html)
+                if not ad:
+                    return fail("linksflys ad page reloaded without a go form")
+                action, fields = ad
+                action_url = urljoin(page.get("url", start), action)
+                data = {name: value for name, value in fields}
+                counter = _linksflys_counter(html)
+                debug("linksflys ad reloaded, countdown:", counter, "s")
+                if opts.get("auto_wait", True) and counter > 0:
+                    time.sleep(counter + 0.6)
+        if not final:
+            return fail("linksflys go link returned no destination")
+        _linksflys_trace(trace, final)
+        return result(final)
+    except Exception as exc:
+        return fail(f"linksflys request failed: {exc}")
 
 
 def _is_safelink_family(url: str) -> bool:
@@ -2978,6 +3421,9 @@ def _resolve_vplink_impl(input_url: str, options: dict | None = None) -> dict:
 
     if _is_leourl(start):
         return _resolve_leourl(start, opts)
+
+    if _is_linksflys(start):
+        return _resolve_linksflys(start, opts)
 
     if _is_linkforge_url(start):
         return _resolve_linkforge(start, opts)
