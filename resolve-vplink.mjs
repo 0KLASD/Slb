@@ -62,7 +62,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.0';
+const VERSION = '1.8.1';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -2058,6 +2058,7 @@ async function resolveLinkforge(start, opts) {
 // leourl.com serves its five-step unlock to phones only. The flow is:
 //
 //   GET  /<code>                    landing form (_token + ref)
+//   GET  /cl/<code>                 landing fingerprint script (hash + device)
 //   POST /<code>                    302 /s/<sid>
 //   GET  /s/<sid>                   302 hidden blog step
 //   GET  /c/<sid>                   per-step obfuscated iPhone fingerprint
@@ -2065,10 +2066,12 @@ async function resolveLinkforge(start, opts) {
 //   ... five steps ...
 //   POST /s/<sid>                   302 /<code>/ready?u=...&s=...
 //
-// The step page hashes an iPhone's native functions, a CSS layout and script
-// line number in a per-load script. The first step also needs Turnstile. Both
-// resolvers use the iPhone UA, the normal local solver, and a local hash of
-// the script so no browser is needed for the fingerprint itself.
+// Both the landing /cl and step /c pages hash an iPhone's native functions, a
+// CSS layout, script line number and JSON device string in a per-load script.
+// The first step also needs Turnstile. Both resolvers use the iPhone UA, the
+// normal local solver, and a local hash of the script so no browser is needed
+// for the fingerprints themselves. The device timezone must match the proxy
+// exit country or the landing POST gets "Turn off your VPN".
 const LEOURL_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) ' +
   'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 ' +
@@ -2112,10 +2115,24 @@ function decodeEntities(value) {
 function leourlPageError(page, where) {
   const text = page.html || '';
   const low = text.toLowerCase();
-  if (page.status === 403 || page.status === 429 || low.includes('bot detected')) {
+  if (
+    low.includes('turn off your vpn') ||
+    low.includes('vpn or proxy') ||
+    low.includes('vpn detected')
+  ) {
     const detail = leourlText(text) || `HTTP ${page.status}`;
-    if (page.status === 403 && low.includes('please open the link again')) {
-      return `leourl rejected the landing form at ${where} (HTTP 403, session token or proxy exit flagged; retry with --proxy): ${detail}`;
+    return `leourl VPN/proxy block at ${where}: ${detail}`;
+  }
+  if (
+    page.status === 403 || page.status === 419 || page.status === 429 ||
+    low.includes('bot detected') || low.includes('session expired')
+  ) {
+    const detail = leourlText(text) || `HTTP ${page.status}`;
+    if (low.includes('please open the link again')) {
+      return `leourl rejected the landing form at ${where} (HTTP ${page.status}, session token or proxy exit flagged; retry with --proxy): ${detail}`;
+    }
+    if (low.includes('session expired')) {
+      return `leourl session expired at ${where} (HTTP ${page.status}; retrying with a fresh session): ${detail}`;
     }
     return `leourl bot check at ${where}: ${detail}`;
   }
@@ -2124,6 +2141,10 @@ function leourlPageError(page, where) {
     return `leourl link unavailable at ${where}: ${detail}`;
   }
   return null;
+}
+
+function leourlRetryable(error) {
+  return /leourl (?:bot check|vpn\/proxy block|rejected the landing form|session expired|request failed)/i.test(error || '');
 }
 
 async function leourlFetch(url, referer, opts) {
@@ -2369,29 +2390,60 @@ function leourlLayoutWidths(css) {
   return `${Math.floor(firstWidth + 0.5)},${Math.floor(secondWidth + 0.5)}`;
 }
 
-function leourlFingerprint(script) {
+const LEOURL_DEVICE_PROFILES = [
+  ['390x844', '3', '4', '5', 'Asia/Manila', '-480', 'en-US', 'iPhone', 'Apple GPU'],
+  ['390x844', '3', '4', '5', 'America/Los_Angeles', '480', 'en-US', 'iPhone', 'Apple GPU'],
+  ['390x844', '3', '4', '5', 'America/New_York', '300', 'en-US', 'iPhone', 'Apple GPU'],
+  ['390x844', '3', '4', '5', 'UTC', '0', 'en-US', 'iPhone', 'Apple GPU'],
+];
+
+function leourlDeviceString(profile = null) {
+  return JSON.stringify(profile || LEOURL_DEVICE_PROFILES[0]);
+}
+
+// Both the landing (/cl/<code>) and step (/c/<sid>) scripts decode a per-load
+// string table, hash the browser environment with two imul accumulators and
+// append two hidden inputs: the hash and the JSON device string it was
+// computed over. The script is rebuilt on every load.
+function leourlFingerprintFields(script, device = null) {
   const page = decodeLeourlScript(script);
   const lines = page.split('\n');
+  const dev = device || leourlDeviceString();
 
-  let field = null;
-  let match = page.match(/\.name\s*=\s*(["'])([^"']+)\1/);
-  if (match) field = match[2];
-  if (!field) {
-    match = page.match(/setAttribute\(\s*["']name["']\s*,\s*(["'])([^"']+)\1/);
-    if (match) field = match[2];
+  const pairs = [];
+  for (const m of page.matchAll(
+    /\.name\s*=\s*(["'])([^"']+)\1\s*;\s*[A-Za-z_$][\w$]*\s*\.value\s*=\s*(\w+)/g,
+  )) {
+    pairs.push([m[2], m[3]]);
+  }
+  if (!pairs.length) {
+    for (const m of page.matchAll(
+      /setAttribute\(\s*["']name["']\s*,\s*(["'])([^"']+)\1\s*\)/g,
+    )) {
+      const tail = page.slice(m.index + m[0].length, m.index + m[0].length + 300);
+      const val = tail.match(/\.value\s*=\s*(\w+)/);
+      if (val) pairs.push([m[2], val[1]]);
+    }
+    if (!pairs.length) {
+      const m = page.match(/\.name\s*=\s*(["'])([^"']+)\1/);
+      if (m) pairs.push([m[2], null]);
+    }
   }
 
   let hashCalls = [];
+  let hashVar = null;
   for (const line of lines) {
     const found = [
       ...line.matchAll(/\b(\w+)\s*\(\s*(\w+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/g),
     ].map((m) => [m[1], m[2], Number(m[3]), Number(m[4])]);
     if (found.length >= 2 && line.includes('var ')) {
       hashCalls = found;
+      const hm = line.match(/\bvar\s+(\w+)\s*=/);
+      if (hm) hashVar = hm[1];
       break;
     }
   }
-  if (!hashCalls.length) return { field, value: null };
+  if (!hashCalls.length) return [];
   const concatVar = hashCalls[0][1];
 
   let concatExpr = null;
@@ -2405,9 +2457,14 @@ function leourlFingerprint(script) {
       break;
     }
   }
-  if (!concatExpr) return { field, value: null };
+  if (!concatExpr) return [];
 
   const values = {};
+
+  const deviceVar = page.match(
+    /\bvar\s+(\w+)\s*=\s*\w+\s*\[\s*["']JSON["']\s*\]\s*\[\s*["']stringify["']\s*\]\s*\(\s*\[/,
+  );
+  if (deviceVar) values[deviceVar[1]] = dev;
 
   const native = page.match(
     /\bvar\s+(\w+)\s*=\s*\w+\s*\[\s*["']Function["']\s*\]\s*\[\s*["']prototype["']\s*\]\s*\[\s*["']toString["']\s*\]\s*\[\s*["']call["']\s*\]\s*\(([^;]+)\);/,
@@ -2440,6 +2497,7 @@ function leourlFingerprint(script) {
   }
 
   for (const m of page.matchAll(/\bvar\s+(\w+)\s*=\s*([^;]*maxTouchPoints[^;]*);/g)) {
+    if (m[1] in values || /JSON|stringify/.test(m[2])) continue;
     let bits = '';
     for (let term of splitPlus(m[2])) {
       term = term.trim();
@@ -2502,7 +2560,7 @@ function leourlFingerprint(script) {
     } else if (part.includes('userAgentData') || part.includes('webdriver')) {
       text += '0';
     } else {
-      return { field, value: null };
+      return [];
     }
   }
 
@@ -2514,26 +2572,40 @@ function leourlFingerprint(script) {
     return result.toString(16);
   };
   const digest = hashCalls.map(([, , seed, prime]) => hashTerm(text, seed, prime)).join('');
-  return { field, value: digest };
+
+  const out = [];
+  for (const [name, valVar] of pairs) {
+    if (!name) continue;
+    if (!valVar || valVar === hashVar) out.push({ name, value: digest });
+    else if (valVar in values) out.push({ name, value: values[valVar] });
+    else if (/^-?\d+(?:\.\d+)?$/.test(valVar)) {
+      out.push({ name, value: String(Math.trunc(Number(valVar))) });
+    } else return [];
+  }
+  return out;
+}
+
+function leourlFingerprint(script, device = null) {
+  const fields = leourlFingerprintFields(script, device);
+  if (!fields.length) return { field: null, value: null };
+  return { field: fields[0].name, value: fields[0].value };
 }
 
 async function resolveLeourl(start, opts) {
-  let result = await resolveLeourlOnce(start, opts);
-  if (!result.ok && /bot check/i.test(result.error || '')) {
-    // The edge proxy rotates exit IPs; one flagged connection can fail at
-    // any step. A fresh landing session usually gets a clean exit.
-    debug('leourl: bot check, retrying with a fresh session');
-    await sleep(1000);
-    result = await resolveLeourlOnce(start, opts);
-    if (!result.ok && /bot check/i.test(result.error || '') &&
-        opts.proxy && opts.proxy.includes('edge-3') && !process.env.VP_LEOURL_ALT) {
-      // The sibling edge often has a clean exit when edge-3 is flagged.
-      debug('leourl: still flagged, retrying via edge-4');
-      const altOpts = { ...opts, proxy: opts.proxy.replace('edge-3', 'edge-4') };
+  let last = null;
+  const variants = [opts];
+  if (opts.proxy && opts.proxy.includes('edge-3')) {
+    variants.push({ ...opts, proxy: opts.proxy.replace('edge-3', 'edge-4') });
+  }
+  for (let vi = 0; vi < variants.length; vi++) {
+    const variant = variants[vi];
+    if (vi > 0) {
+      if (process.env.VP_LEOURL_ALT) continue;
+      debug('leourl: retrying via alternate edge proxy');
       const altArgs = [...process.argv.slice(1)];
       const pi = altArgs.indexOf('--proxy');
-      if (pi !== -1 && pi + 1 < altArgs.length) altArgs[pi + 1] = altOpts.proxy;
-      else altArgs.push('--proxy', altOpts.proxy);
+      if (pi !== -1 && pi + 1 < altArgs.length) altArgs[pi + 1] = variant.proxy;
+      else altArgs.push('--proxy', variant.proxy);
       const child = spawn(process.execPath, altArgs, {
         stdio: 'inherit',
         env: { ...process.env, VP_PROXY_APPLIED: '', VP_LEOURL_ALT: '1' },
@@ -2541,11 +2613,40 @@ async function resolveLeourl(start, opts) {
       const code = await new Promise((resolve) => child.on('exit', (c) => resolve(c ?? 1)));
       process.exit(code);
     }
+    for (let pi = 0; pi < LEOURL_DEVICE_PROFILES.length; pi++) {
+      const device = leourlDeviceString(LEOURL_DEVICE_PROFILES[pi]);
+      let result = await resolveLeourlOnce(start, variant, device);
+      if (result.ok) return result;
+      last = result;
+      const err = result.error || '';
+      if (!leourlRetryable(err)) return result;
+      if (/vpn\/proxy block/i.test(err)) {
+        if (pi + 1 < LEOURL_DEVICE_PROFILES.length) {
+          debug(
+            'leourl: VPN/proxy check, retrying with timezone',
+            LEOURL_DEVICE_PROFILES[pi + 1][4],
+          );
+        }
+        continue;
+      }
+      // The edge proxy rotates exit IPs; one flagged connection can fail at
+      // any step. A fresh landing session usually gets a clean exit.
+      debug('leourl: transient block, retrying with a fresh session');
+      await sleep(1000);
+      result = await resolveLeourlOnce(start, variant, device);
+      if (result.ok) return result;
+      last = result;
+      const retryErr = result.error || '';
+      if (!leourlRetryable(retryErr)) return result;
+      if (/vpn\/proxy block/i.test(retryErr)) continue;
+      break;
+    }
   }
-  return result;
+  return last || { ok: false, url: null, steps: 0, trace: [], error: 'leourl failed' };
 }
 
-async function resolveLeourlOnce(start, opts) {
+async function resolveLeourlOnce(start, opts, device = null) {
+  if (!device) device = leourlDeviceString();
   const trace = [{ hop: 1, url: start }];
   const fail = (message) => ({ ok: false, url: null, steps: trace.length, trace, error: message });
   const result = (final) => {
@@ -2575,9 +2676,26 @@ async function resolveLeourlOnce(start, opts) {
       );
     }
 
+    const landingData = { _token: token, ref };
+    const clMatch = (landing.html || '').match(
+      /<script\b[^>]*\bsrc\s*=\s*["']([^"']*\/cl\/[^"']+)["']/i,
+    );
+    if (clMatch) {
+      const clUrl = new URL(clMatch[1].replace(/\\\//g, '/'), start).href;
+      const cl = await leourlFetch(clUrl, start, opts);
+      if (cl.status !== 200) {
+        return fail(`leourl landing fingerprint script failed: HTTP ${cl.status}`);
+      }
+      const fpFields = leourlFingerprintFields(cl.html || '', device);
+      if (!fpFields.length) {
+        return fail('leourl landing fingerprint script could not be parsed');
+      }
+      for (const f of fpFields) landingData[f.name] = f.value;
+    }
+
     const posted = await leourlPost(
       start,
-      { _token: token, ref },
+      landingData,
       start,
       new URL(start).origin,
       opts,
@@ -2620,14 +2738,14 @@ async function resolveLeourlOnce(start, opts) {
       if (script.status !== 200) {
         return fail(`leourl fingerprint script failed: HTTP ${script.status}`);
       }
-      const { field, value } = leourlFingerprint(script.html || '');
-      if (!field || !value) {
+      const fpFields = leourlFingerprintFields(script.html || '', device);
+      if (!fpFields.length) {
         return fail('leourl fingerprint script could not be parsed');
       }
 
       const fields = { ...form.fields };
       const data = { ...fields, d: 'ios' };
-      data[field] = value;
+      for (const f of fpFields) data[f.name] = f.value;
 
       if ('human' in fields || 'cf-turnstile-response' in fields) {
         const sitekey = body.match(SITEKEY_RE);

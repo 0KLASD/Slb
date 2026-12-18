@@ -92,7 +92,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -933,6 +933,7 @@ def _is_linkforge_url(url: str) -> bool:
 # leourl.com serves its five-step unlock to phones only. The flow is:
 #
 #   GET  /<code>                    landing form (_token + ref)
+#   GET  /cl/<code>                 landing fingerprint script (hash + device)
 #   POST /<code>                    302 /s/<sid>
 #   GET  /s/<sid>                   302 hidden blog step
 #   GET  /c/<sid>                   per-step obfuscated iPhone-fingerprint script
@@ -940,11 +941,13 @@ def _is_linkforge_url(url: str) -> bool:
 #   ... five steps ...
 #   POST /s/<sid>                   302 /<code>/ready?u=...&s=...
 #
-# The hidden step page fingerprints an iPhone with a per-load script, and the
-# first step also needs a Turnstile token. We use the iPhone UA for every
-# request, solve Turnstile with the normal local solver, and compute the
-# script's device hash locally. Direct datacenter IPs are rejected with
-# "Bot detected"; the built-in proxy is required.
+# Both the landing /cl script and the step /c script fingerprint an iPhone
+# with a per-load script; each injects the hash and the JSON device string it
+# hashes. The first step also needs a Turnstile token. We use the iPhone UA
+# for every request, solve Turnstile with the normal local solver, and compute
+# the scripts' device hashes locally. Direct datacenter IPs are rejected with
+# "Bot detected"; the built-in proxy is required. The device timezone must
+# match the proxy exit country or the landing POST gets "Turn off your VPN".
 LEOURL_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 "
@@ -976,19 +979,49 @@ def _leourl_text(page: str, limit: int = 220) -> str:
 def _leourl_page_error(resp, where: str) -> str | None:
     text = resp.text or ""
     low = text.lower()
-    if resp.status_code in (403, 429) or "bot detected" in low:
+    if (
+        "turn off your vpn" in low
+        or "vpn or proxy" in low
+        or "vpn detected" in low
+    ):
         detail = _leourl_text(text) or f"HTTP {resp.status_code}"
-        if resp.status_code == 403 and "please open the link again" in low:
+        return f"leourl VPN/proxy block at {where}: {detail}"
+    if (
+        resp.status_code in (403, 419, 429)
+        or "bot detected" in low
+        or "session expired" in low
+    ):
+        detail = _leourl_text(text) or f"HTTP {resp.status_code}"
+        if "please open the link again" in low:
             return (
-                f"leourl rejected the landing form at {where} (HTTP 403, "
-                "session token or proxy exit flagged; retry with --proxy): "
-                + detail
+                f"leourl rejected the landing form at {where} (HTTP "
+                f"{resp.status_code}, session token or proxy exit flagged; "
+                "retry with --proxy): " + detail
+            )
+        if "session expired" in low:
+            return (
+                f"leourl session expired at {where} (HTTP {resp.status_code}; "
+                "retrying with a fresh session): " + detail
             )
         return f"leourl bot check at {where}: {detail}"
     if re.search(r"link (?:not found|has expired|is no longer available)", low):
         detail = _leourl_text(text) or f"HTTP {resp.status_code}"
         return f"leourl link unavailable at {where}: {detail}"
     return None
+
+
+def _leourl_retryable(error: str) -> bool:
+    low = (error or "").lower()
+    return any(
+        key in low
+        for key in (
+            "leourl bot check",
+            "leourl vpn/proxy block",
+            "leourl rejected the landing form",
+            "leourl session expired",
+            "leourl request failed",
+        )
+    )
 
 
 def _leourl_request(session, method: str, url: str, opts: dict, data=None,
@@ -1209,64 +1242,100 @@ def _leourl_layout_widths(css: list[str]) -> str | None:
     return f"{math.floor(first_width + 0.5)},{math.floor(second_width + 0.5)}"
 
 
-def _leourl_fingerprint(script: str):
-    """Return (input field name, value) for the current /c/<sid> script.
+LEOURL_DEVICE_PROFILES = (
+    ["390x844", "3", "4", "5", "Asia/Manila", "-480", "en-US", "iPhone", "Apple GPU"],
+    ["390x844", "3", "4", "5", "America/Los_Angeles", "480", "en-US", "iPhone", "Apple GPU"],
+    ["390x844", "3", "4", "5", "America/New_York", "300", "en-US", "iPhone", "Apple GPU"],
+    ["390x844", "3", "4", "5", "UTC", "0", "en-US", "iPhone", "Apple GPU"],
+)
 
-    The script is rebuilt on every step. It hashes the native function source,
-    a deliberate null-dereference message, CSS.supports, a flexbox layout pair,
-    the script line number and iPhone flags. The values below mirror WebKit on
-    an iPhone; see README for the field format.
+
+def _leourl_device_string(profile=None) -> str:
+    """JSON.stringify() of the iPhone device fields (all strings)."""
+    import json as _json
+
+    return _json.dumps(list(profile or LEOURL_DEVICE_PROFILES[0]), separators=(",", ":"))
+
+
+def _leourl_fingerprint_fields(script: str, device: str | None = None):
+    """Return [(input_name, value), ...] injected by a /cl or /c script.
+
+    Both the landing (/cl/<code>) and step (/c/<sid>) scripts decode a
+    per-load string table, hash the browser environment with two imul
+    accumulators and append two hidden inputs: the hash and the JSON device
+    string it was computed over. The script is rebuilt on every load.
     """
     page = _leourl_decode_script(script)
     lines = page.splitlines()
+    if device is None:
+        device = _leourl_device_string()
 
-    field = None
-    match = re.search(r"""\.name\s*=\s*(["'])([^"']+)\1""", page)
-    if match:
-        field = match.group(2)
-    if not field:
-        match = re.search(
-            r"""setAttribute\(\s*["']name["']\s*,\s*(["'])([^"']+)\1""",
+    pairs = []
+    for m in re.finditer(
+        r"""\.name\s*=\s*(["'])([^"']+)\1\s*;\s*[A-Za-z_$][\w$]*\s*\.value\s*=\s*(\w+)""",
+        page,
+    ):
+        pairs.append([m.group(2), m.group(3)])
+    if not pairs:
+        for m in re.finditer(
+            r"""setAttribute\(\s*["']name["']\s*,\s*(["'])([^"']+)\1\s*\)""",
             page,
-        )
-        if match:
-            field = match.group(2)
+        ):
+            tail = page[m.end():m.end() + 300]
+            val = re.search(r"""\.value\s*=\s*(\w+)""", tail)
+            if val:
+                pairs.append([m.group(2), val.group(1)])
+        if not pairs:
+            m = re.search(r"""\.name\s*=\s*(["'])([^"']+)\1""", page)
+            if m:
+                pairs.append([m.group(2), None])
 
     hash_calls = []
+    hash_var = None
     for line in lines:
         found = [
-            (m.group(1), m.group(2), int(m.group(3)), int(m.group(4)))
-            for m in re.finditer(
+            (mm.group(1), mm.group(2), int(mm.group(3)), int(mm.group(4)))
+            for mm in re.finditer(
                 r"\b(\w+)\s*\(\s*(\w+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", line
             )
         ]
         if len(found) >= 2 and "var " in line:
             hash_calls = found
+            hm = re.search(r"\bvar\s+(\w+)\s*=", line)
+            if hm:
+                hash_var = hm.group(1)
             break
     if not hash_calls:
-        return field, None
+        return []
     concat_var = hash_calls[0][1]
 
     concat_expr = None
     for line in lines:
-        match = re.search(
+        mm = re.search(
             r"\bvar\s+" + re.escape(concat_var) + r"\s*=\s*(.+?)\s*;?\s*$", line
         )
-        if match and "+" in match.group(1):
-            concat_expr = match.group(1).rstrip(";").strip()
+        if mm and "+" in mm.group(1):
+            concat_expr = mm.group(1).rstrip(";").strip()
             break
     if not concat_expr:
-        return field, None
+        return []
 
     values: dict[str, str] = {}
 
-    for match in re.finditer(
+    for m in re.finditer(
+        r"""\bvar\s+(\w+)\s*=\s*\w+\s*\[\s*["']JSON["']\s*\]\s*\[\s*["']stringify["']\s*\]\s*\(\s*\[""",
+        page,
+    ):
+        values[m.group(1)] = device
+        break
+
+    for m in re.finditer(
         r"\bvar\s+(\w+)\s*=\s*\w+\s*\[\s*[\"']Function[\"']\s*\]\s*"
         r"\[\s*[\"']prototype[\"']\s*\]\s*\[\s*[\"']toString[\"']\s*\]\s*"
         r"\[\s*[\"']call[\"']\s*\]\s*\(([^;]+)\);",
         page,
     ):
-        var, arg = match.group(1), match.group(2)
+        var, arg = m.group(1), m.group(2)
         props = re.findall(r"\[\s*[\"']([^\"']+)[\"']\s*\]", arg)
         if not props:
             props = re.findall(r"\.(\w+)", arg)
@@ -1276,9 +1345,9 @@ def _leourl_fingerprint(script: str):
 
     null_var = None
     index_var = None
-    match = re.search(r"\bvar\s+(\w+)\s*=\s*null\s*,\s*(\w+)\s*=\s*(\d+)", page)
-    if match:
-        null_var, index_var = match.group(1), match.group(2)
+    m = re.search(r"\bvar\s+(\w+)\s*=\s*null\s*,\s*(\w+)\s*=\s*(\d+)", page)
+    if m:
+        null_var, index_var = m.group(1), m.group(2)
         message = re.search(
             r"catch\s*\(\s*\w+\s*\)\s*\{\s*(\w+)\s*=\s*String\(\s*\w+\s*"
             r"\[\s*[\"']message[\"']\s*\]\s*\)",
@@ -1289,17 +1358,19 @@ def _leourl_fingerprint(script: str):
                 f"null is not an object (evaluating '{null_var}[{index_var}]')"
             )
 
-    for match in re.finditer(
+    for m in re.finditer(
         r"\bvar\s+(\w+)\s*=\s*String\(\s*\w+\s*\[\s*[\"']CSS[\"']\s*\]\s*"
         r"\[\s*[\"']supports[\"']\s*\]\s*\(([^;]*)\)\s*\);",
         page,
     ):
-        var, arg = match.group(1), match.group(2)
+        var, arg = m.group(1), m.group(2)
         args = re.findall(r"[\"']([^\"']*)[\"']", arg)
         values[var] = "true" if args[:2] == ["-webkit-touch-callout", "none"] else "false"
 
-    for match in re.finditer(r"\bvar\s+(\w+)\s*=\s*([^;]*maxTouchPoints[^;]*);", page):
-        var, rhs = match.group(1), match.group(2)
+    for m in re.finditer(r"\bvar\s+(\w+)\s*=\s*([^;]*maxTouchPoints[^;]*);", page):
+        var, rhs = m.group(1), m.group(2)
+        if var in values or "JSON" in rhs or "stringify" in rhs:
+            continue
         bits = ""
         for term in _leourl_split_plus(rhs):
             term = term.strip()
@@ -1320,9 +1391,9 @@ def _leourl_fingerprint(script: str):
     widths = _leourl_layout_widths(css)
     if widths:
         for line in lines:
-            match = re.search(r"\bvar\s+(\w+)\s*=\s*[^;]*offsetWidth[^;]*;", line)
-            if match:
-                values[match.group(1)] = widths
+            m = re.search(r"\bvar\s+(\w+)\s*=\s*[^;]*offsetWidth[^;]*;", line)
+            if m:
+                values[m.group(1)] = widths
                 break
 
     error_line = None
@@ -1335,13 +1406,13 @@ def _leourl_fingerprint(script: str):
             break
     if error_line is not None:
         for line in lines:
-            match = re.search(
+            m = re.search(
                 r"\bvar\s+(\w+)\s*=\s*String\(\s*\w+\s*"
                 r"\[\s*[\"']line[\"']\s*\]\s*\)",
                 line,
             )
-            if match:
-                values[match.group(1)] = str(error_line)
+            if m:
+                values[m.group(1)] = str(error_line)
                 break
 
     text = ""
@@ -1359,7 +1430,7 @@ def _leourl_fingerprint(script: str):
         elif "userAgentData" in part or "webdriver" in part:
             text += "0"
         else:
-            return field, None
+            return []
 
     def hash_term(value: str, seed: int, prime: int) -> str:
         result = seed & 0xFFFFFFFF
@@ -1370,7 +1441,27 @@ def _leourl_fingerprint(script: str):
         return format(result, "x")
 
     digest = "".join(hash_term(text, seed, prime) for _, _, seed, prime in hash_calls)
-    return field, digest
+
+    out = []
+    for name, val_var in pairs:
+        if not name:
+            continue
+        if not val_var or val_var == hash_var:
+            out.append((name, digest))
+        elif val_var in values:
+            out.append((name, values[val_var]))
+        elif re.fullmatch(r"-?\d+(?:\.\d+)?", val_var):
+            out.append((name, str(int(float(val_var)))))
+        else:
+            return []
+    return out
+
+
+def _leourl_fingerprint(script: str, device: str | None = None):
+    fields = _leourl_fingerprint_fields(script, device)
+    if not fields:
+        return None, None
+    return fields[0]
 
 
 def _resolve_leourl(start: str, opts: dict) -> dict:
@@ -1378,30 +1469,49 @@ def _resolve_leourl(start: str, opts: dict) -> dict:
     variants = [opts]
     if "edge-3" in proxy:
         variants.append({**opts, "proxy": proxy.replace("edge-3", "edge-4")})
-    result = None
+    last = None
     for idx, variant in enumerate(variants):
         if idx:
             debug("leourl: retrying via alternate edge proxy")
             time.sleep(1.0)
-        result = _resolve_leourl_once(start, variant)
-        if result.get("ok"):
-            return result
-        if "bot check" in (result.get("error") or "").lower():
-            # The edge proxy rotates exit IPs; one flagged connection can fail
-            # at any step. A fresh landing session usually gets a clean exit.
-            debug("leourl: bot check, retrying with a fresh session")
-            time.sleep(1.0)
-            result = _resolve_leourl_once(start, variant)
+        for p_idx, profile in enumerate(LEOURL_DEVICE_PROFILES):
+            device = _leourl_device_string(profile)
+            result = _resolve_leourl_once(start, variant, device)
             if result.get("ok"):
                 return result
-            if "bot check" not in (result.get("error") or "").lower():
+            last = result
+            err = result.get("error") or ""
+            if not _leourl_retryable(err):
                 return result
-        else:
-            return result
-    return result
+            if "vpn/proxy block" in err.lower():
+                # The landing fingerprint's timezone/country must match the
+                # proxy exit; try the next device profile.
+                if p_idx + 1 < len(LEOURL_DEVICE_PROFILES):
+                    debug(
+                        "leourl: VPN/proxy check, retrying with timezone",
+                        LEOURL_DEVICE_PROFILES[p_idx + 1][4],
+                    )
+                continue
+            # The edge proxy rotates exit IPs; one flagged connection can fail
+            # at any step. A fresh landing session usually gets a clean exit.
+            debug("leourl: transient block, retrying with a fresh session")
+            time.sleep(1.0)
+            retry = _resolve_leourl_once(start, variant, device)
+            if retry.get("ok"):
+                return retry
+            last = retry
+            retry_err = retry.get("error") or ""
+            if not _leourl_retryable(retry_err):
+                return retry
+            if "vpn/proxy block" in retry_err.lower():
+                continue
+            break
+    return last
 
 
-def _resolve_leourl_once(start: str, opts: dict) -> dict:
+def _resolve_leourl_once(start: str, opts: dict, device: str | None = None) -> dict:
+    if device is None:
+        device = _leourl_device_string()
     trace = [{"hop": 1, "url": start}]
     session = requests.Session()
 
@@ -1437,12 +1547,32 @@ def _resolve_leourl_once(start: str, opts: dict) -> dict:
                 + (": " + _leourl_text(landing.text or "") if landing.text else "")
             )
 
+        data = {"_token": token, "ref": ref}
+        script_match = re.search(
+            r"""<script\b[^>]*\bsrc\s*=\s*["']([^"']*/cl/[^"']+)["']""",
+            landing.text or "",
+            re.I,
+        )
+        if script_match:
+            cl_url = urljoin(start, script_match.group(1).replace("\\/", "/"))
+            cl = _leourl_request(session, "GET", cl_url, opts, referer=start)
+            if cl.status_code != 200:
+                return fail(
+                    "leourl landing fingerprint script failed: HTTP %s"
+                    % cl.status_code
+                )
+            fp_fields = _leourl_fingerprint_fields(cl.text or "", device)
+            if not fp_fields:
+                return fail("leourl landing fingerprint script could not be parsed")
+            for name, value in fp_fields:
+                data[name] = value
+
         posted = _leourl_request(
             session,
             "POST",
             start,
             opts,
-            data={"_token": token, "ref": ref},
+            data=data,
             referer=start,
             origin=f"{urlparse(start).scheme}://{urlparse(start).netloc}",
         )
@@ -1489,14 +1619,15 @@ def _resolve_leourl_once(start: str, opts: dict) -> dict:
                 return fail(
                     "leourl fingerprint script failed: HTTP %s" % script.status_code
                 )
-            field, value = _leourl_fingerprint(script.text or "")
-            if not field or not value:
+            fp_fields = _leourl_fingerprint_fields(script.text or "", device)
+            if not fp_fields:
                 return fail("leourl fingerprint script could not be parsed")
 
             fields = dict(form["fields"])
             data = dict(fields)
             data["d"] = "ios"
-            data[field] = value
+            for name, value in fp_fields:
+                data[name] = value
 
             if "human" in fields or "cf-turnstile-response" in fields:
                 sitekey_match = SITEKEY_RE.search(body)

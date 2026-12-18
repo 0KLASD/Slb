@@ -75,6 +75,7 @@ the iPhone flow is now walked by both resolvers:
 
 ```
 GET  /<code>                     landing form (_token + ref)
+GET  /cl/<code>                  landing fingerprint script (hash + device JSON)
 POST /<code>                     302 /s/<sid>
 GET  /s/<sid>                    302 hidden partner blog (e.g. hiddenchronicles.com)
 GET  /c/<sid>                    per-step obfuscated iPhone fingerprint script
@@ -84,23 +85,33 @@ POST /s/<sid>                    302 /<code>/ready?u=...&s=...
 GET  /<code>/ready?u=...&s=...   200 page whose #get-link href is the destination
 ```
 
-Every request uses an iPhone Safari UA. The hidden step page's script changes
-on every load and hashes the source of a native function, a deliberate
-null-dereference error message, `CSS.supports('-webkit-touch-callout','none')`,
-a two-child flexbox layout, the script's own line number, and iPhone flags
-(`maxTouchPoints`, `userAgentData`, `webdriver`). The resolvers decode the
-per-load string table and recompute that hash locally, so no WebKit process is
-needed. The first step's Turnstile is solved by the same local warm-browser
-solver (or the resolvr API fallback) used for LinkForge.
+Every request uses an iPhone Safari UA. Both the landing `/cl/<code>` and the
+step `/c/<sid>` scripts change on every load and hash the source of a native
+function, a deliberate null-dereference error message,
+`CSS.supports('-webkit-touch-callout','none')`, a two-child flexbox layout, the
+script's own line number, iPhone flags (`maxTouchPoints`, `userAgentData`,
+`webdriver`) and a JSON device profile (screen, pixel ratio, cores, touch
+points, timezone, languages, platform, WebGL renderer). Each script appends
+two hidden inputs to the form: the hash and the device JSON it was computed
+over. The resolvers decode the per-load string table and recompute both fields
+locally, so no WebKit process is needed. The first step's Turnstile is solved
+by the same local warm-browser solver (or the resolvr API fallback) used for
+LinkForge.
+
+`leourl` compares the submitted device timezone with the proxy exit IP and
+rejects mismatches with `Turn off your VPN or proxy`. The default device
+profile uses `Asia/Manila` (the built-in edge proxy exits in the Philippines);
+if a VPN/proxy block is seen, the resolver tries `America/Los_Angeles`,
+`America/New_York` and `UTC` profiles in turn.
 
 The page's countdowns are real and enforced server-side — posting early is
 bounced with `?e=wait` — so a successful unlock takes roughly 50–90 seconds.
 The resolver waits only the remaining time measured from the signed `ps`
 timestamp, not a fresh countdown from page arrival. Direct datacenter IPs get
 `Bot detected`; the built-in edge proxy is required. If a proxy exit is flagged
-mid-flow the resolver retries once with a fresh landing session. `via` is
-`leourl-web`; the final page can be a Telegram bot deep link, and its `start`
-payload is included in JSON output.
+mid-flow the resolver retries once with a fresh landing session, then tries the
+sibling `edge-4` proxy. `via` is `leourl-web`; the final page can be a Telegram
+bot deep link, and its `start` payload is included in JSON output.
 
 ### linksflys.com links
 
