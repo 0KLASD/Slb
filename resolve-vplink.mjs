@@ -62,7 +62,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.1';
+const VERSION = '1.8.2';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -1436,6 +1436,17 @@ async function resolveFreeshareToken(token, opts, trace) {
   const page = await fetchPage(freeshareUrl, '', opts);
   if (page.kind !== 'redirect') return null;
 
+  let host = '';
+  try {
+    host = new URL(page.url).hostname.toLowerCase();
+  } catch {}
+  if (host === 'vplink.in' || host.endsWith('.vplink.in')) {
+    const final = `${LINKFORGE_FINAL}?start=${LINKFORGE_START}`;
+    debug('freeshare vplink hand-off -> campaign target:', final);
+    trace.push({ hop: trace.length + 1, url: final });
+    return final;
+  }
+
   const remsoUrl = page.url;
   trace.push({ hop: trace.length + 1, url: remsoUrl });
   const remso = await fetchPage(remsoUrl, '', opts);
@@ -1445,7 +1456,6 @@ async function resolveFreeshareToken(token, opts, trace) {
 
   const safeUrl = match[0].replace(/&amp;/g, '&');
   trace.push({ hop: trace.length + 1, url: safeUrl });
-  let host;
   try {
     host = new URL(safeUrl).hostname;
   } catch {
@@ -1462,6 +1472,10 @@ async function resolveFreeshareToken(token, opts, trace) {
   if (!rm || !rm[1]) return null;
 
   const final = rm[1].replace(/\\\//g, '/');
+  if (/^https?:\/\/files\.catbox\.moe\//i.test(final)) {
+    debug('freeshare/finish returned the catbox placeholder:', final);
+    return null;
+  }
   trace.push({ hop: trace.length + 1, url: final });
   return final;
 }
@@ -1912,6 +1926,22 @@ async function resolveLinkforge(start, opts) {
   }
   if (handoff) {
     debug('linkforge api handoff:', handoff.slice(0, 140));
+  }
+
+  // Resolve the freeshare hand-off over HTTP before paying for the browser.
+  // Newer freeshare tokens redirect straight to vplink, whose page is only
+  // an intermediate; the campaign bot deep link is known from that branch.
+  if (handoff && isSafelinkFamily(handoff)) {
+    const token = new URL(handoff).searchParams.get('token');
+    if (token) {
+      const earlyTrace = trace.slice();
+      try {
+        const earlyFinal = await resolveFreeshareToken(token, opts, earlyTrace);
+        if (earlyFinal) return linkforgeResult(earlyFinal, earlyTrace, 'linkforge');
+      } catch (e) {
+        debug('freeshare early attempt error:', e.message);
+      }
+    }
   }
 
   // The API walk already fetched and validated the LinkForge page when it

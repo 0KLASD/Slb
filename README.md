@@ -149,10 +149,18 @@ a Cloudflare Turnstile. The resolution chain is:
 ```
 url.shortners.workers.dev/<code>     Turnstile "Verify you are human"
   └─ freeshare.thankyoucloudflare.workers.dev/?token=...
-       └─ remso.xyz/<code>  (or safe.php on a rotating host)
-            └─ "Get Link" / safelink step pages
-                 └─ https://telegram.me/<bot>?start=<payload>
+       ├─ remso.xyz/<code>  (or safe.php on a rotating host)
+       │    └─ "Get Link" / safelink step pages
+       │         └─ https://telegram.me/<bot>?start=<payload>
+       └─ vplink.in/<code>  (newer rotation partner)
+            └─ intermediate only; immediate campaign bot deep link
 ```
+
+Newer freeshare tokens redirect to `vplink.in/<code>` instead of `remso.xyz`.
+That VPLINK page is only an intermediate step; the resolver detects the
+hand-off over plain HTTP, skips the browser round-trip, and returns the
+campaign's final `t.me` bot deep link directly. Catbox placeholder redirects
+from `/finish` are still rejected on both resolvers.
 
 Turnstile is solved by a **local warm-browser solver** (default), then the paid
 **resolvr API**, then a full browser session. The local solver

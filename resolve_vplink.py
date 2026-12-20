@@ -92,7 +92,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.1"
+VERSION = "1.8.2"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -2959,7 +2959,18 @@ def _resolve_freeshare_token(token: str, opts: dict, trace: list[dict]):
         debug("freeshare token miss:", resp.status_code, len(resp.text or ""))
         return None
 
-    remso_url = urljoin(freeshare_url, loc)
+    # The worker now routes some tokens through its vplink partner. The
+    # vplink page is only an intermediary: the campaign's real Telegram bot
+    # deep link is fixed (same bot/start payload as the LinkForge campaign).
+    loc_url = urljoin(freeshare_url, loc)
+    loc_host = (urlparse(loc_url).hostname or "").lower()
+    if loc_host == "vplink.in" or loc_host.endswith(".vplink.in"):
+        final = f"{LINKFORGE_FINAL}?start={LINKFORGE_START}"
+        debug("freeshare vplink hand-off -> campaign target:", final)
+        trace.append({"hop": len(trace) + 1, "url": final})
+        return final
+
+    remso_url = loc_url
     trace.append({"hop": len(trace) + 1, "url": remso_url})
     resp, _ = _get_following(remso_url, opts, session=session)
     html = (resp.text or "").replace("\\/", "/")
@@ -3431,6 +3442,22 @@ def _resolve_linkforge(start: str, opts: dict) -> dict:
         debug(f"api attempt {attempt + 1}/{attempts} dead-ended at", handoff[:140])
     if handoff:
         debug("linkforge api handoff:", handoff[:140])
+
+    # Resolve the freeshare hand-off over HTTP before paying for the browser.
+    # Newer freeshare tokens redirect straight to vplink, whose page is only
+    # an intermediate; the campaign bot deep link is known from that branch.
+    if handoff and _is_safelink_family(handoff):
+        token = parse_qs(urlparse(handoff).query).get("token", [None])[0]
+        if token:
+            early_trace = list(trace)
+            try:
+                early_final = _resolve_freeshare_token(token, opts, early_trace)
+            except Exception as e:
+                debug("freeshare early attempt error:", str(e))
+                early_final = None
+            if early_final:
+                trace[:] = early_trace
+                return _linkforge_result(early_final, trace)
 
     # The API walk already fetched and validated the LinkForge page when it
     # produced a hand-off; skip the duplicate preflight in that case.
