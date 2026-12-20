@@ -62,7 +62,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.2';
+const VERSION = '1.8.3';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -2624,24 +2624,20 @@ function leourlFingerprint(script, device = null) {
 async function resolveLeourl(start, opts) {
   let last = null;
   const variants = [opts];
-  if (opts.proxy && opts.proxy.includes('edge-3')) {
-    variants.push({ ...opts, proxy: opts.proxy.replace('edge-3', 'edge-4') });
+  if (opts.proxy && opts.proxy.includes('edge-')) {
+    for (const edge of ['1', '7', '4']) {
+      const altProxy = opts.proxy.replace(/edge-\d+/, 'edge-' + edge);
+      if (altProxy !== opts.proxy && !variants.some((v) => v.proxy === altProxy)) {
+        variants.push({ ...opts, proxy: altProxy });
+      }
+    }
   }
+  const hasAlts = variants.length > 1;
   for (let vi = 0; vi < variants.length; vi++) {
     const variant = variants[vi];
     if (vi > 0) {
-      if (process.env.VP_LEOURL_ALT) continue;
       debug('leourl: retrying via alternate edge proxy');
-      const altArgs = [...process.argv.slice(1)];
-      const pi = altArgs.indexOf('--proxy');
-      if (pi !== -1 && pi + 1 < altArgs.length) altArgs[pi + 1] = variant.proxy;
-      else altArgs.push('--proxy', variant.proxy);
-      const child = spawn(process.execPath, altArgs, {
-        stdio: 'inherit',
-        env: { ...process.env, VP_PROXY_APPLIED: '', VP_LEOURL_ALT: '1' },
-      });
-      const code = await new Promise((resolve) => child.on('exit', (c) => resolve(c ?? 1)));
-      process.exit(code);
+      await sleep(1000);
     }
     for (let pi = 0; pi < LEOURL_DEVICE_PROFILES.length; pi++) {
       const device = leourlDeviceString(LEOURL_DEVICE_PROFILES[pi]);
@@ -2659,8 +2655,13 @@ async function resolveLeourl(start, opts) {
         }
         continue;
       }
-      // The edge proxy rotates exit IPs; one flagged connection can fail at
-      // any step. A fresh landing session usually gets a clean exit.
+      if (hasAlts) {
+        // Edge-3 can be flagged at a late step (bot check); switching to a
+        // clean sibling edge is faster than retrying the same one.
+        debug('leourl: transient block, switching edge proxy');
+        break;
+      }
+      // No alternate edge was configured; retry once with a fresh session.
       debug('leourl: transient block, retrying with a fresh session');
       await sleep(1000);
       result = await resolveLeourlOnce(start, variant, device);

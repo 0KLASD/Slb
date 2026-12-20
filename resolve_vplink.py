@@ -92,7 +92,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.2"
+VERSION = "1.8.3"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -1467,8 +1467,12 @@ def _leourl_fingerprint(script: str, device: str | None = None):
 def _resolve_leourl(start: str, opts: dict) -> dict:
     proxy = opts.get("proxy") or ""
     variants = [opts]
-    if "edge-3" in proxy:
-        variants.append({**opts, "proxy": proxy.replace("edge-3", "edge-4")})
+    if "edge-" in proxy:
+        for edge in ("1", "7", "4"):
+            alt = re.sub(r"edge-\d+", "edge-" + edge, proxy)
+            if alt != proxy and all(v.get("proxy") != alt for v in variants):
+                variants.append({**opts, "proxy": alt})
+    has_alts = len(variants) > 1
     last = None
     for idx, variant in enumerate(variants):
         if idx:
@@ -1492,8 +1496,12 @@ def _resolve_leourl(start: str, opts: dict) -> dict:
                         LEOURL_DEVICE_PROFILES[p_idx + 1][4],
                     )
                 continue
-            # The edge proxy rotates exit IPs; one flagged connection can fail
-            # at any step. A fresh landing session usually gets a clean exit.
+            if has_alts:
+                # Edge-3 can be flagged at a late step (bot check); switching
+                # to a clean sibling edge is faster than retrying the same one.
+                debug("leourl: transient block, switching edge proxy")
+                break
+            # No alternate edge was configured; retry once with a fresh session.
             debug("leourl: transient block, retrying with a fresh session")
             time.sleep(1.0)
             retry = _resolve_leourl_once(start, variant, device)

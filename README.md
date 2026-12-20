@@ -109,9 +109,10 @@ bounced with `?e=wait` — so a successful unlock takes roughly 50–90 seconds.
 The resolver waits only the remaining time measured from the signed `ps`
 timestamp, not a fresh countdown from page arrival. Direct datacenter IPs get
 `Bot detected`; the built-in edge proxy is required. If a proxy exit is flagged
-mid-flow the resolver retries once with a fresh landing session, then tries the
-sibling `edge-4` proxy. `via` is `leourl-web`; the final page can be a Telegram
-bot deep link, and its `start` payload is included in JSON output.
+mid-flow the resolver switches to the sibling `edge-1`, `edge-7` and `edge-4`
+proxies (a flagged edge often fails at the final step with `Bot detected`).
+`via` is `leourl-web`; the final page can be a Telegram bot deep link, and its
+`start` payload is included in JSON output.
 
 ### linksflys.com links
 
