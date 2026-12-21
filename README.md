@@ -154,14 +154,21 @@ url.shortners.workers.dev/<code>     Turnstile "Verify you are human"
        │    └─ "Get Link" / safelink step pages
        │         └─ https://telegram.me/<bot>?start=<payload>
        └─ vplink.in/<code>  (newer rotation partner)
-            └─ intermediate only; immediate campaign bot deep link
+            └─ freeshare /finish?t=T1  → "Almost there" Continue
+                 └─ vplink.in/<alias2>
+                      └─ freeshare /finish?t=T2
+                           └─ https://telegram.me/<bot>?start=<per-code payload>
 ```
 
 Newer freeshare tokens redirect to `vplink.in/<code>` instead of `remso.xyz`.
-That VPLINK page is only an intermediate step; the resolver detects the
-hand-off over plain HTTP, skips the browser round-trip, and returns the
-campaign's final `t.me` bot deep link directly. Catbox placeholder redirects
-from `/finish` are still rejected on both resolvers.
+The resolver reads the mobile VPLINK page's `firstp` base64 payload to obtain
+the next freeshare `/finish` token, follows the `recover=1` Continue hand-off
+through the second VPLINK alias, and accepts only a per-code Telegram deep
+link from the final `/finish` redirect. Catbox placeholder redirects and
+ad-group invites are rejected rather than replaced with a fixed campaign link;
+if the final `/finish` rejects the token (for example the worker currently
+returns a 403 `Something went wrong` page), the resolver reports that failure
+with the chain trace instead of returning another code's file link.
 
 Turnstile is solved by a **local warm-browser solver** (default), then the paid
 **resolvr API**, then a full browser session. The local solver
@@ -169,12 +176,23 @@ Turnstile is solved by a **local warm-browser solver** (default), then the paid
 in ~2s for free; the resolver POSTs the token and walks the rest of the chain
 over plain HTTP — follow the hand-off, solve the safelink widget the same way,
 then read the step page's `REDIRECT_URL` or submit its `tpForm`. Direct codes
-resolve in ~5–9s. Codes that land in the freeshare/safelink family cannot be
-finished over HTTP, so the walk hands off to the browser as soon as it sees that
-redirect instead of crawling to a dead-end ad invite; the browser starts at the
-freeshare URL (skipping a second LinkForge solve) and those codes finish in
-~15–25s. A host that serves an ad-only or stalled variant is detected and
-retried with a fresh host.
+resolve in ~5–9s. Codes that land in the freeshare/vplink family walk their
+`/finish` tokens over plain HTTP (reading the mobile VPLINK `firstp` payload),
+so they finish in roughly 10–15s without the browser; legacy remso/safelink
+hosts still fall back to the browser starting at the freeshare URL (skipping a
+second LinkForge solve). A host that serves an ad-only or stalled variant is
+detected and retried with a fresh host.
+
+The final answer is the bot deep link, including its per-code start payload:
+
+```
+https://telegram.me/<bot>?start=<payload>
+```
+
+JSON output also exposes the payload as `start`. Ad-group invites are never
+returned as the final destination; when the chain ends at an invite (or the
+final freeshare `/finish` rejects its token), resolution fails instead of
+substituting a fixed campaign link.
 
 If the local solver is unavailable, the resolver uses the **resolvr API**
 (`cloudflare_turnstile`, ~1.5s on a residential IP, $0.001/solve). The built-in
@@ -201,19 +219,10 @@ ad page opens an article tab whose `tp98` button bounces `iskerts.com` →
 codes also redirect straight to a `file.*.workers.dev/?start=...` hand-off URL
 before Telegram; both routes are captured.
 
-The final answer is the bot deep link, including its start payload:
-
-```
-https://telegram.me/Hannah_UWU1bot?start=aWQtNDUz...
-```
-
-JSON output also exposes the payload as `start`. When a visit is served the
-rotating ad invite instead, the resolver returns the campaign's fixed bot deep
-link (with `start`) and keeps the skipped invite in `ad_url`. Safelink
-`t.me/+...` invites are always skipped: they point at a "Big Billion Sale"
-group, not the promised content. A per-code `Hannah_UWU1bot?start=...` link
-reached through the browser's finish hand-off is returned as-is; the fixed
-campaign link is only the last-resort fallback when no finish branch exists.
+When a visit is served the rotating ad invite instead, the resolver reports
+that it could not find a per-code destination and keeps the skipped invite in
+`ad_url`. Safelink `t.me/+...` invites are always rejected: they point at a
+"Big Billion Sale" group, not the promised content.
 
 Local solver requirements on headless Linux: `pip install patchright`, a
 Chromium binary (set `CHROME=/path/to/chrome`, or one from

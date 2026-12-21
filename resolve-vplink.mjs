@@ -28,8 +28,8 @@
 // HTTP, including the safelink's own Turnstile. If the API is unavailable
 // (--no-resolvr) or the HTTP walk dead-ends, the resolver launches a normal
 // Chromium under Xvfb, reads the freeshare URL from Chrome's History, then
-// drives the same chain with CDP. That chain often ends at an ad-group invite;
-// the real bot deep link is returned instead (see ad_url).
+// drives the same chain with CDP. Per-code destinations come from freeshare
+// /finish hand-offs; ad-group invites and Catbox placeholders are rejected.
 //
 // leourl.com links are iPhone-only five-step unlocks. The resolver follows the
 // iPhone web flow, solves the first step's Turnstile with the local solver,
@@ -62,7 +62,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.3';
+const VERSION = '1.8.4';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -94,8 +94,9 @@ const DEFAULTS = {
 
 const LINKFORGE_HOST = 'url.shortners.workers.dev';
 const FREESHARE_HOST = 'freeshare.thankyoucloudflare.workers.dev';
-const LINKFORGE_FINAL = 'https://t.me/Hannah_UWU1bot';
-const LINKFORGE_START = 'aWQtNDUzOTc2NzM4MDY0MDQ5MzEtNDUzOTg2NzYxMTc0NDIwOTg';
+const VPLINK_MOBILE_UA =
+  'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36';
 const AD_INVITE_RE = /^https?:\/\/(?:t|telegram)\.me\/\+([A-Za-z0-9_-]+)/i;
 const SAFE_URL_RE = /https?:\/\/[^"'\s<>\\]+?\/safe\.php\?[^"'\s<>\\]+/i;
 const REDIRECT_URL_RE = /REDIRECT_URL\s*=\s*['"]([^'"]+)['"]/;
@@ -200,13 +201,13 @@ function proxyEnv(proxy, base = process.env) {
   return env;
 }
 
-async function fetchPage(url, referer, opts) {
+async function fetchPage(url, referer, opts, userAgent = UA) {
   let lastErr = null;
   for (let attempt = 0; attempt <= opts.retry5xx; attempt++) {
     try {
       const res = await fetch(url, {
         headers: {
-          'User-Agent': UA,
+          'User-Agent': userAgent,
           Accept:
             'text/html,application/xhtml+xml,application/xml;q=0.9,' +
             'image/avif,image/webp,*/*;q=0.8',
@@ -409,6 +410,22 @@ function firstpFinalOf(h) {
     }
   } catch {}
   return isCandidateFinalUrl(u) ? u : null;
+}
+
+function firstpAnyUrl(h) {
+  const m =
+    h.match(/var\s+firstp\s*=\s*\{[\s\S]*?\burl\s*:\s*["']([^"']+)["']/i) ||
+    h.match(/firstp\.url\s*=\s*["']([^"']+)["']/i);
+  if (!m) return null;
+  const u = m[1].replace(/&amp;/gi, '&').replace(/\\\//g, '/');
+  try {
+    const parsed = new URL(u);
+    for (const [, v] of parsed.searchParams) {
+      const dec = decodeBase64Url(v);
+      if (dec && /^https?:\/\//i.test(dec)) return dec;
+    }
+  } catch {}
+  return /^https?:\/\//i.test(u) ? u : null;
 }
 
 function getLinkOf(h) {
@@ -1431,6 +1448,143 @@ export async function browserChain(start, opts = {}) {
   return { telegram, ad_url: adUrl, urls };
 }
 
+async function vplinkHandoffDestination(aliasUrl, opts, trace) {
+  let cur = aliasUrl;
+  let referer = '';
+  for (let hop = 0; hop < 25; hop += 1) {
+    let page;
+    try {
+      page = await fetchPage(cur, referer, opts, VPLINK_MOBILE_UA);
+    } catch (e) {
+      debug('vplink handoff fetch failed:', e.message);
+      return null;
+    }
+    if (page.kind === 'redirect') {
+      referer = cur;
+      cur = page.url;
+      continue;
+    }
+    if (page.kind !== 'html' || page.status !== 200) {
+      debug('vplink handoff status:', page.status, cur.slice(0, 100));
+      return null;
+    }
+    const html = page.html || '';
+    const gate = jsRedirectOf(html);
+    if (gate) {
+      referer = cur;
+      cur = new URL(gate.replace(/\\\//g, '/'), cur).href;
+      continue;
+    }
+    let host = '';
+    try {
+      host = new URL(cur).hostname.toLowerCase();
+    } catch {}
+    if (html.includes('learn_more.php') && host !== 'vplink.in') {
+      jar.set('adcadg', 'insurance,online_colleges,study_abroad,finance,loan');
+      const hm = html.match(/href=["']([^"']*learn_more\.php[^"']*)["']/i);
+      const nxt = hm
+        ? new URL(hm[1].replace(/&amp;/gi, '&'), cur).href
+        : new URL('/studyinsurances/learn_more.php', cur).href;
+      referer = cur;
+      cur = nxt;
+      continue;
+    }
+    if ((host === 'vplink.in' || host.endsWith('.vplink.in')) && html.includes('go-link')) {
+      let final = firstpAnyUrl(html);
+      if (!final) {
+        const found = extractFinal(html);
+        final = found ? found.url : null;
+      }
+      if (final) return final;
+      debug('vplink final page had no firstp destination (len', html.length, ')');
+      return null;
+    }
+  }
+  debug('vplink handoff loop limit at', cur.slice(0, 100));
+  return null;
+}
+
+async function finishUntilTelegram(startUrl, opts, trace) {
+  let cur = startUrl;
+  for (let step = 0; step < 8; step += 1) {
+    let host = '';
+    try {
+      host = new URL(cur).hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+    if (host === 'vplink.in' || host.endsWith('.vplink.in')) {
+      const dest = await vplinkHandoffDestination(cur, opts, trace);
+      if (!dest) return null;
+      if (/^https?:\/\/files\.catbox\.moe\//i.test(dest) || AD_INVITE_RE.test(dest)) {
+        debug('freeshare chain refused an ad/placeholder destination:', dest.slice(0, 100));
+        return null;
+      }
+      cur = dest;
+      continue;
+    }
+    if (host === FREESHARE_HOST && new URL(cur).pathname.replace(/\/$/, '') === '/finish') {
+      trace.push({ hop: trace.length + 1, url: cur });
+      let page;
+      try {
+        page = await fetchPage(cur, '', opts);
+      } catch (e) {
+        debug('freeshare finish fetch failed:', e.message);
+        return null;
+      }
+      if (page.kind === 'redirect') {
+        const nxt = page.url;
+        if (/^https?:\/\/files\.catbox\.moe\//i.test(nxt) || AD_INVITE_RE.test(nxt)) {
+          debug('freeshare finish refused destination:', nxt.slice(0, 100));
+          return null;
+        }
+        if (isTelegramUrl(nxt)) return nxt;
+        cur = nxt;
+        continue;
+      }
+      if (page.kind === 'html' && page.status === 200) {
+        const html = page.html || '';
+        const m = html.match(/href=["']([^"']*\/finish\?[^"']*recover=1[^"']*)["']/i);
+        if (m) {
+          const cont = new URL(m[1].replace(/&amp;/gi, '&'), cur).href;
+          trace.push({ hop: trace.length + 1, url: cont });
+          let r2;
+          try {
+            r2 = await fetchPage(cont, cur, opts);
+          } catch (e) {
+            debug('freeshare recover fetch failed:', e.message);
+            return null;
+          }
+          if (r2.kind === 'redirect') {
+            const nxt = r2.url;
+            if (/^https?:\/\/files\.catbox\.moe\//i.test(nxt) || AD_INVITE_RE.test(nxt)) {
+              debug('freeshare recover refused destination:', nxt.slice(0, 100));
+              return null;
+            }
+            if (isTelegramUrl(nxt)) return nxt;
+            cur = nxt;
+            continue;
+          }
+          debug(
+            'freeshare recover did not redirect:',
+            r2.status,
+            (r2.html || '').length,
+          );
+          return null;
+        }
+        debug('freeshare finish page had no Continue link:', page.status, html.length);
+        return null;
+      }
+      debug('freeshare finish rejected token:', page.status, (page.html || '').length);
+      return null;
+    }
+    if (/^https?:\/\/files\.catbox\.moe\//i.test(cur) || AD_INVITE_RE.test(cur)) return null;
+    if (isTelegramUrl(cur)) return cur;
+    return null;
+  }
+  return null;
+}
+
 async function resolveFreeshareToken(token, opts, trace) {
   const freeshareUrl = `https://${FREESHARE_HOST}/?token=${token}`;
   const page = await fetchPage(freeshareUrl, '', opts);
@@ -1441,10 +1595,20 @@ async function resolveFreeshareToken(token, opts, trace) {
     host = new URL(page.url).hostname.toLowerCase();
   } catch {}
   if (host === 'vplink.in' || host.endsWith('.vplink.in')) {
-    const final = `${LINKFORGE_FINAL}?start=${LINKFORGE_START}`;
-    debug('freeshare vplink hand-off -> campaign target:', final);
-    trace.push({ hop: trace.length + 1, url: final });
+    trace.push({ hop: trace.length + 1, url: page.url });
+    const final = await finishUntilTelegram(page.url, opts, trace);
+    if (final) debug('freeshare vplink chain ->', final);
+    else debug('freeshare vplink chain did not produce a final destination');
     return final;
+  }
+  if (host === FREESHARE_HOST) {
+    let pathname = '';
+    try {
+      pathname = new URL(page.url).pathname;
+    } catch {}
+    if (pathname.includes('/finish')) {
+      return finishUntilTelegram(page.url, opts, trace);
+    }
   }
 
   const remsoUrl = page.url;
@@ -1482,14 +1646,13 @@ async function resolveFreeshareToken(token, opts, trace) {
 
 function linkforgeResult(final, trace, via = 'linkforge', adUrl = null) {
   if (AD_INVITE_RE.test(final)) {
-    debug('linkforge ad invite skipped:', final);
+    debug('linkforge ad invite rejected (no per-code destination):', final);
     return {
-      ok: true,
-      url: `${LINKFORGE_FINAL}?start=${LINKFORGE_START}`,
-      via: 'linkforge-ad-skip',
+      ok: false,
+      url: null,
       steps: trace.length,
       trace,
-      start: LINKFORGE_START,
+      error: 'LinkForge chain ended at an ad-group invite; no per-code destination was found',
       ad_url: final,
     };
   }
@@ -1929,8 +2092,8 @@ async function resolveLinkforge(start, opts) {
   }
 
   // Resolve the freeshare hand-off over HTTP before paying for the browser.
-  // Newer freeshare tokens redirect straight to vplink, whose page is only
-  // an intermediate; the campaign bot deep link is known from that branch.
+  // Newer freeshare tokens redirect to vplink; the worker's /finish hand-offs
+  // carry the per-code Telegram deep link, so walk them directly.
   if (handoff && isSafelinkFamily(handoff)) {
     const token = new URL(handoff).searchParams.get('token');
     if (token) {
@@ -1940,6 +2103,21 @@ async function resolveLinkforge(start, opts) {
         if (earlyFinal) return linkforgeResult(earlyFinal, earlyTrace, 'linkforge');
       } catch (e) {
         debug('freeshare early attempt error:', e.message);
+      }
+      if (
+        earlyTrace.some(
+          (h) => (h.url || '').includes('vplink.in') || (h.url || '').includes('/finish?'),
+        )
+      ) {
+        trace.splice(0, trace.length, ...earlyTrace);
+        return {
+          ok: false,
+          url: null,
+          steps: trace.length,
+          trace,
+          error:
+            'freeshare vplink chain did not return a per-code destination (final /finish rejected the token)',
+        };
       }
     }
   }
@@ -2039,6 +2217,14 @@ async function resolveLinkforge(start, opts) {
         if (final) return linkforgeResult(final, attemptTrace, 'linkforge', adUrl);
       } catch (e) {
         debug('freeshare attempt error:', e.message);
+      }
+      if (
+        attemptTrace.some(
+          (h) => (h.url || '').includes('vplink.in') || (h.url || '').includes('/finish?'),
+        )
+      ) {
+        trace.splice(0, trace.length, ...attemptTrace);
+        break;
       }
       debug('freeshare attempt', attempt + 1, 'hit a dead branch');
       if (attempt < 5) await sleep(400);

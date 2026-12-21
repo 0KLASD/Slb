@@ -41,8 +41,9 @@ including the safelink's own Turnstile. If the API is unavailable (--no-resolvr)
 or the HTTP walk dead-ends, the resolver starts a normal Chromium under Xvfb,
 lets Turnstile solve, reads the freeshare URL from Chrome's history, and drives
 the same chain with CDP. That chain often ends at a Telegram ad-group invite;
-the resolver returns the real bot deep link (with its fixed start payload)
-instead and reports the skipped invite as `ad_url`.
+the resolver follows the per-code /finish hand-off to the Telegram bot deep
+link (with its per-code start payload); ad-group invites and Catbox
+placeholders are rejected rather than replaced with a fixed campaign link.
 
 leourl.com links are iPhone-only five-step unlocks. The resolver follows the
 iPhone web flow, solves the first step's Turnstile with the local solver, and
@@ -92,7 +93,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.3"
+VERSION = "1.8.4"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -131,16 +132,18 @@ LINKFORGE_HOST = "url.shortners.workers.dev"
 FREESHARE_HOST = "freeshare.thankyoucloudflare.workers.dev"
 
 # The freeshare -> remso -> safelink chain is an ad interstitial. Its
-# REDIRECT_URL is a Telegram invite to a "Big Billion Sale" ad group (observed
-# codes: -ImjJ7_ezp01Nzk1, SAjs1_-isWg2ODhk), not the content the shortlink
-# promises. Invites are replaced with the real bot.
+# REDIRECT_URL can be a Telegram invite to a "Big Billion Sale" ad group
+# (observed codes: -ImjJ7_ezp01Nzk1, SAjs1_-isWg2ODhk), not the content the
+# shortlink promises. A per-code destination comes from freeshare's /finish
+# redirects; ad-group invites are never treated as the final target.
 AD_INVITE_RE = re.compile(r"^https?://(?:t|telegram)\.me/\+([A-Za-z0-9_-]+)", re.I)
-LINKFORGE_FINAL = "https://t.me/Hannah_UWU1bot"
-# The LinkForge worker serves a single campaign: every code resolves to this
-# bot, and the deep-link payload is campaign-wide rather than per-code. When a
-# visit is served the rotating ad invite instead, this is still the destination
-# the invite stands in for.
-LINKFORGE_START = "aWQtNDUzOTc2NzM4MDY0MDQ5MzEtNDUzOTg2NzYxMTc0NDIwOTg"
+VPLINK_MOBILE_UA = (
+    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+)
+CONTINUE_FINISH_RE = re.compile(
+    r"""href=["']([^"']*/finish\?[^"']*recover=1[^"']*)["']""", re.I
+)
 
 # Resolvr solves a Turnstile in ~1.5s on a residential IP, versus ~8-15s for a
 # cold Chromium on a datacenter IP. The API is used for the LinkForge widget
@@ -466,6 +469,29 @@ def firstp_final_of(h: str):
     except Exception:
         pass
     return u if is_candidate_final_url(u) else None
+
+
+def _firstp_destination_any(h: str):
+    """Decode VPLINK's firstp payload without the gate-host filter.
+
+    freeshare's finish URL is hosted on *.workers.dev, whose host contains
+    "cloudflare", so is_candidate_final_url() rejects it as a gate host.
+    """
+    m = re.search(
+        r"""var\s+firstp\s*=\s*\{[\s\S]*?\burl\s*:\s*["']([^"']+)["']""", h, re.I
+    ) or re.search(r"""firstp\.url\s*=\s*["']([^"']+)["']""", h, re.I)
+    if not m:
+        return None
+    u = html_unescape(m.group(1)).replace("\\/", "/")
+    try:
+        for values in parse_qs(urlparse(u).query).values():
+            for v in values:
+                dec = decode_base64_url(v)
+                if dec and re.match(r"^https?://", dec, re.I):
+                    return dec
+    except Exception:
+        pass
+    return u if re.match(r"^https?://", u, re.I) else None
 
 
 GET_LINK_PATTERNS = [
@@ -2955,10 +2981,163 @@ def _http_post(url: str, data: dict, opts: dict, referer: str = "", session=None
     raise last_err
 
 
+def _vplink_handoff_destination(alias_url: str, opts: dict, session, trace: list[dict]):
+    """Resolve a freeshare-issued vplink alias to its embedded destination.
+
+    The mobile VPLINK template still carries the destination in `firstp`
+    (the desktop page hides it). This walks the lightweight gate chain with a
+    mobile UA and extracts the next freeshare `/finish` token (or a direct
+    Telegram link) from that page.
+    """
+    cur, referer = alias_url, ""
+    headers_base = {
+        "User-Agent": VPLINK_MOBILE_UA,
+        "Accept": (
+            "text/html,application/xhtml+xml,application/xml;q=0.9,"
+            "image/avif,image/webp,*/*;q=0.8"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    for _ in range(25):
+        headers = dict(headers_base)
+        if referer:
+            headers["Referer"] = referer
+        resp = None
+        last_err = None
+        for attempt in range(3):
+            try:
+                resp = session.get(
+                    cur,
+                    headers=headers,
+                    proxies=_proxy_map(opts),
+                    timeout=_timeout(opts),
+                    allow_redirects=False,
+                )
+                break
+            except requests.RequestException as e:
+                last_err = e
+                time.sleep(0.8 * (attempt + 1))
+        if resp is None:
+            debug("vplink handoff fetch failed:", str(last_err))
+            return None
+        loc = resp.headers.get("Location")
+        if resp.status_code in (301, 302, 303, 307, 308) and loc:
+            referer, cur = cur, urljoin(cur, loc)
+            continue
+        if resp.status_code != 200:
+            debug("vplink handoff status:", resp.status_code, cur[:100])
+            return None
+        html = resp.text or ""
+        # Match the mobile-template walk: JS redirect, then article gate links.
+        gate = js_redirect_of(html)
+        if gate:
+            referer, cur = cur, urljoin(cur, gate.replace("\\/", "/"))
+            continue
+        host = (urlparse(cur).hostname or "").lower()
+        if "learn_more.php" in html and host != "vplink.in":
+            session.cookies.set(
+                "adcadg", "insurance,online_colleges,study_abroad,finance,loan",
+                domain=host,
+            )
+            hm = re.search(r"""href=["']([^"']*learn_more\.php[^"']*)["']""", html, re.I)
+            nxt = (
+                urljoin(cur, html_unescape(hm.group(1)).replace("&amp;", "&"))
+                if hm
+                else urljoin(cur, "/studyinsurances/learn_more.php")
+            )
+            referer, cur = cur, nxt
+            continue
+        if (host == "vplink.in" or host.endswith(".vplink.in")) and "go-link" in html:
+            final = _firstp_destination_any(html)
+            if not final:
+                found = extract_final(html)
+                final = found["url"] if found else None
+            if final:
+                return final
+            debug("vplink final page had no firstp destination (len", len(html), ")")
+            return None
+    debug("vplink handoff loop limit at", cur[:100])
+    return None
+
+
+def _finish_until_telegram(start_url: str, opts: dict, session, trace: list[dict]):
+    """Follow freeshare /finish -> vplink -> /finish until a final redirect.
+
+    Returns the per-code Telegram deep link (never a Catbox placeholder or an
+    ad-group invite), or None when the worker rejects/fails the final token.
+    """
+    cur = start_url
+    for _ in range(8):
+        try:
+            host = (urlparse(cur).hostname or "").lower()
+        except Exception:
+            return None
+        if host == "vplink.in" or host.endswith(".vplink.in"):
+            dest = _vplink_handoff_destination(cur, opts, session, trace)
+            if not dest:
+                return None
+            if CATBOX_RE.match(dest) or AD_INVITE_RE.match(dest):
+                debug("freeshare chain refused an ad/placeholder destination:", dest[:100])
+                return None
+            cur = dest
+            continue
+        if host == FREESHARE_HOST and urlparse(cur).path.rstrip("/") == "/finish":
+            trace.append({"hop": len(trace) + 1, "url": cur})
+            resp = _http_get(cur, opts, session=session)
+            loc = resp.headers.get("Location")
+            if resp.status_code in (301, 302, 303, 307, 308) and loc:
+                nxt = urljoin(cur, loc)
+                if CATBOX_RE.match(nxt) or AD_INVITE_RE.match(nxt):
+                    debug("freeshare finish refused destination:", nxt[:100])
+                    return None
+                if _is_telegram_url(nxt):
+                    return nxt
+                cur = nxt
+                continue
+            html = resp.text or ""
+            if resp.status_code == 200:
+                m = CONTINUE_FINISH_RE.search(html)
+                if m:
+                    cont = urljoin(cur, html_unescape(m.group(1)).replace("&amp;", "&"))
+                    trace.append({"hop": len(trace) + 1, "url": cont})
+                    r2 = _http_get(cont, opts, referer=cur, session=session)
+                    loc2 = r2.headers.get("Location")
+                    if r2.status_code in (301, 302, 303, 307, 308) and loc2:
+                        nxt = urljoin(cont, loc2)
+                        if CATBOX_RE.match(nxt) or AD_INVITE_RE.match(nxt):
+                            debug("freeshare recover refused destination:", nxt[:100])
+                            return None
+                        if _is_telegram_url(nxt):
+                            return nxt
+                        cur = nxt
+                        continue
+                    debug(
+                        "freeshare recover did not redirect:",
+                        r2.status_code,
+                        len(r2.text or ""),
+                    )
+                    return None
+                debug(
+                    "freeshare finish page had no Continue link:",
+                    resp.status_code,
+                    len(html),
+                )
+                return None
+            debug("freeshare finish rejected token:", resp.status_code, len(html))
+            return None
+        if CATBOX_RE.match(cur) or AD_INVITE_RE.match(cur):
+            return None
+        if _is_telegram_url(cur):
+            return cur
+        return None
+    return None
+
+
 def _resolve_freeshare_token(token: str, opts: dict, trace: list[dict]):
-    """freeshare token -> remso -> safelink step -> REDIRECT_URL."""
+    """freeshare token -> partner rotation/finish -> final destination."""
     # safe.php sets cookies that the host root checks before rendering the
-    # step page; a shared session is required.
+    # step page; a shared session is required. The vplink path also keeps its
+    # freeshare cookies in this session for the `/finish` returns.
     session = requests.Session()
     freeshare_url = f"https://{FREESHARE_HOST}/?token={token}"
     resp = _http_get(freeshare_url, opts, session=session)
@@ -2967,15 +3146,18 @@ def _resolve_freeshare_token(token: str, opts: dict, trace: list[dict]):
         debug("freeshare token miss:", resp.status_code, len(resp.text or ""))
         return None
 
-    # The worker now routes some tokens through its vplink partner. The
-    # vplink page is only an intermediary: the campaign's real Telegram bot
-    # deep link is fixed (same bot/start payload as the LinkForge campaign).
     loc_url = urljoin(freeshare_url, loc)
     loc_host = (urlparse(loc_url).hostname or "").lower()
     if loc_host == "vplink.in" or loc_host.endswith(".vplink.in"):
-        final = f"{LINKFORGE_FINAL}?start={LINKFORGE_START}"
-        debug("freeshare vplink hand-off -> campaign target:", final)
-        trace.append({"hop": len(trace) + 1, "url": final})
+        trace.append({"hop": len(trace) + 1, "url": loc_url})
+        final = _finish_until_telegram(loc_url, opts, session, trace)
+        if final:
+            debug("freeshare vplink chain ->", final)
+        else:
+            debug("freeshare vplink chain did not produce a final destination")
+        return final
+    if loc_host == FREESHARE_HOST and "/finish" in urlparse(loc_url).path:
+        final = _finish_until_telegram(loc_url, opts, session, trace)
         return final
 
     remso_url = loc_url
@@ -3076,15 +3258,13 @@ def normalize_final(url: str) -> str:
 
 def _linkforge_result(final: str, trace: list[dict], via: str = "linkforge", ad_url: str | None = None) -> dict:
     if AD_INVITE_RE.match(final):
-        debug("linkforge ad invite skipped:", final)
-        url = f"{LINKFORGE_FINAL}?start={LINKFORGE_START}"
+        debug("linkforge ad invite rejected (no per-code destination):", final)
         return {
-            "ok": True,
-            "url": url,
-            "via": "linkforge-ad-skip",
+            "ok": False,
+            "url": None,
             "steps": len(trace),
             "trace": trace,
-            "start": LINKFORGE_START,
+            "error": "LinkForge chain ended at an ad-group invite; no per-code destination was found",
             "ad_url": final,
         }
     result = {"ok": True, "url": final, "via": via, "steps": len(trace), "trace": trace}
@@ -3417,7 +3597,7 @@ def _resolve_linkforge_api(start: str, opts: dict):
         # An ad invite is not the destination the user wants: the per-code
         # Telegram deep link only appears after the browser's second-tab
         # finish hand-off, so hand the invite back and let the caller drive
-        # the browser instead of substituting the fixed campaign link here.
+        # the browser instead of substituting a fixed campaign link here.
         trace.append({"hop": len(trace) + 1, "url": ad_url})
         return None, ad_url
     return None, handoff
@@ -3452,8 +3632,8 @@ def _resolve_linkforge(start: str, opts: dict) -> dict:
         debug("linkforge api handoff:", handoff[:140])
 
     # Resolve the freeshare hand-off over HTTP before paying for the browser.
-    # Newer freeshare tokens redirect straight to vplink, whose page is only
-    # an intermediate; the campaign bot deep link is known from that branch.
+    # Newer freeshare tokens redirect to vplink; the worker's /finish hand-offs
+    # carry the per-code Telegram deep link, so walk them directly.
     if handoff and _is_safelink_family(handoff):
         token = parse_qs(urlparse(handoff).query).get("token", [None])[0]
         if token:
@@ -3466,6 +3646,18 @@ def _resolve_linkforge(start: str, opts: dict) -> dict:
             if early_final:
                 trace[:] = early_trace
                 return _linkforge_result(early_final, trace)
+            if any(
+                "vplink.in" in (h.get("url") or "") or "/finish?" in (h.get("url") or "")
+                for h in early_trace
+            ):
+                trace[:] = early_trace
+                return {
+                    "ok": False,
+                    "url": None,
+                    "steps": len(trace),
+                    "trace": trace,
+                    "error": "freeshare vplink chain did not return a per-code destination (final /finish rejected the token)",
+                }
 
     # The API walk already fetched and validated the LinkForge page when it
     # produced a hand-off; skip the duplicate preflight in that case.
@@ -3552,6 +3744,12 @@ def _resolve_linkforge(start: str, opts: dict) -> dict:
             if final:
                 trace[:] = attempt_trace
                 return _linkforge_result(final, trace)
+            if any(
+                "vplink.in" in (h.get("url") or "") or "/finish?" in (h.get("url") or "")
+                for h in attempt_trace
+            ):
+                trace[:] = attempt_trace
+                break
             debug("freeshare attempt", attempt + 1, "hit a dead branch")
             if attempt < 5:
                 time.sleep(0.4)
