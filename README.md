@@ -157,22 +157,41 @@ url.shortners.workers.dev/<code>     Turnstile "Verify you are human"
        ├─ remso.xyz/<code>  (or safe.php on a rotating host)
        │    └─ "Get Link" / safelink step pages
        │         └─ https://telegram.me/<bot>?start=<payload>
-       └─ vplink.in/<code>  (newer rotation partner)
-            └─ freeshare /finish?t=T1  → "Almost there" Continue
-                 └─ vplink.in/<alias2>
+       ├─ vplink.in/<code>  (newer rotation partner)
+       │    └─ freeshare /finish?t=T1  → "Almost there" Continue
+       │         └─ vplink.in/<alias2>
+       │              └─ freeshare /finish?t=T2
+       │                   └─ https://telegram.me/<bot>?start=<per-code payload>
+       └─ arolinks.com/<code>  (VPLINK-style safelink alias)
+            │  Opening Link gate → reload alias with gate as Referer
+            │  → open page firstp base64 payload
+            └─ freeshare /finish?t=T1 → recover=1 Continue
+                 └─ arolinks.com/<alias2> (firstp again)
                       └─ freeshare /finish?t=T2
                            └─ https://telegram.me/<bot>?start=<per-code payload>
 ```
 
-Newer freeshare tokens redirect to `vplink.in/<code>` instead of `remso.xyz`.
-The resolver reads the mobile VPLINK page's `firstp` base64 payload to obtain
-the next freeshare `/finish` token, follows the `recover=1` Continue hand-off
-through the second VPLINK alias, and accepts only a per-code Telegram deep
-link from the final `/finish` redirect. Catbox placeholder redirects and
-ad-group invites are rejected rather than replaced with a fixed campaign link;
-if the final `/finish` rejects the token (for example the worker currently
-returns a 403 `Something went wrong` page), the resolver reports that failure
-with the chain trace instead of returning another code's file link.
+Newer freeshare tokens redirect to `vplink.in/<code>` or an `arolinks.com/<code>`
+safelink alias instead of `remso.xyz`. For arolinks, the first hit is an
+"Opening Link" JS gate; reloading the alias with that gate as `Referer` returns
+the open page whose `firstp` base64 payload wraps the next freeshare `/finish`
+URL. The resolver reads that payload (skipping the `luresult.in` ad article),
+follows the `recover=1` Continue hand-off through the second alias, and accepts
+only a per-code Telegram deep link from the final `/finish` redirect. Catbox
+placeholder redirects, ad-group invites, and intermediate safelink URLs are
+rejected rather than returned as success; if the final `/finish` rejects the
+token (for example the worker currently returns a 403 `Something went wrong`
+page), the resolver reports that failure with the chain trace.
+
+Bringyour exit IPs rotate per edge and host: one edge can be blocked at the
+freeshare root with a 403 `This link isn't working` page while another works,
+and arolinks can flag a different exit with `VPN Detected`. Both resolvers
+therefore rotate the sibling bringyour edges (`edge-4`, `edge-7`, `edge-1`)
+and, if all edges are blocked, fall back to a direct connection per request;
+the same shared cookie session carries across hosts and proxies. `--proxy ''`
+still goes direct without trying the built-in edges or siblings. The Node
+client honors the per-request proxy directly instead of relying on Node's
+startup-only environment proxy.
 
 Turnstile is solved by a **local warm-browser solver** (default), then the paid
 **resolvr API**, then a full browser session. The local solver
@@ -182,10 +201,12 @@ over plain HTTP — follow the hand-off, solve the safelink widget the same way,
 then read the step page's `REDIRECT_URL` or submit its `tpForm`. Direct codes
 resolve in ~5–9s. Codes that land in the freeshare/vplink family walk their
 `/finish` tokens over plain HTTP (reading the mobile VPLINK `firstp` payload),
-so they finish in roughly 10–15s without the browser; legacy remso/safelink
+so they finish in roughly 10–25s without the browser; legacy remso/safelink
 hosts still fall back to the browser starting at the freeshare URL (skipping a
 second LinkForge solve). A host that serves an ad-only or stalled variant is
-detected and retried with a fresh host.
+detected and retried with a fresh host. A blocked edge or expired token is
+reported as an ordinary failed result with `ok: false` and the full hop trace,
+never as an intermediate `arolinks.com` / freeshare `/finish` URL.
 
 The final answer is the bot deep link, including its per-code start payload:
 
@@ -298,7 +319,7 @@ bringyour.com proxy.
 
 ## Usage (Node)
 
-Requires Node 24+ (native `fetch` with `NODE_USE_ENV_PROXY`). No dependencies.
+Requires Node 24+ (native `node:sqlite` and WebSocket). No dependencies.
 The same edge proxy as the Python resolver is built in, so no environment
 variables are needed:
 
@@ -307,9 +328,11 @@ node resolve-vplink.mjs https://vplink.in/HceiF
 ```
 
 Use `--proxy 'https://host:7143'` for a different proxy, or `--proxy ''` to go
-direct. (Node reads its proxy at startup, so the CLI restarts itself once with
-the variables installed; library callers should set `NODE_USE_ENV_PROXY=1` and
-`HTTPS_PROXY` before starting Node.)
+direct. Page requests go through a small built-in HTTP(S)/CONNECT proxy client
+that accepts the proxy per request, so the CLI needs no manual environment
+setup and can rotate bringyour edges per host. Library callers can pass
+`proxy` in the options object; `HTTPS_PROXY`/`NODE_USE_ENV_PROXY` remain
+supported for the other fetch paths.
 
 Human output:
 
@@ -364,7 +387,9 @@ if res['ok']:
 
 Note: each resolver keeps a single cross-host cookie jar, matching the ad
 chain's behavior. Both versions have the edge proxy built in (override with
-`--proxy`); the Node CLI installs it by restarting once, because Node reads
-`NODE_USE_ENV_PROXY` at startup. The Python port does not include the JS-VM
-antibot solver for the rare `entiredust.in` route; it exits with a clear error
-there. The main vplink/pipefitter chain is fully supported by both.
+`--proxy`); LinkForge requests rotate sibling bringyour edges and fall back to
+direct per host when the worker flags an exit, while the Node CLI still keeps
+its startup proxy setup for the remaining fetch paths. The Python port does not
+include the JS-VM antibot solver for the rare `entiredust.in` route; it exits
+with a clear error there. The main vplink/pipefitter chain is fully supported
+by both.

@@ -93,7 +93,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.5"
+VERSION = "1.8.6"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -229,8 +229,10 @@ def store_js_cookies(html: str) -> None:
 
 
 def _proxy_map(opts: dict):
-    url = opts.get("proxy")
-    if not url:
+    if opts.get("proxy") is not None:
+        url = opts.get("proxy") or ""
+    else:
+        url = ""
         for name in (
             "HTTPS_PROXY",
             "https_proxy",
@@ -239,7 +241,7 @@ def _proxy_map(opts: dict):
             "ALL_PROXY",
             "all_proxy",
         ):
-            url = os.environ.get(name)
+            url = os.environ.get(name) or ""
             if url:
                 break
     return {"http": url, "https": url} if url else None
@@ -2253,6 +2255,75 @@ def _is_safelink_family(url: str) -> bool:
     return "freeshare" in (url or "") and "token=" in (url or "")
 
 
+class _FreeshareBlocked(RuntimeError):
+    """The freeshare worker rejected this proxy exit (not the token itself)."""
+
+
+def _is_safelink_alias_host(host: str) -> bool:
+    host = (host or "").lower()
+    return host == "arolinks.com" or host.endswith(".arolinks.com")
+
+
+def _is_freeshare_block_page(resp) -> bool:
+    if resp is None or resp.status_code not in (403, 429):
+        return False
+    text = html_unescape(resp.text or "").lower()
+    return "this link isn't working" in text
+
+
+def _linkforge_proxy_variants(opts: dict) -> list[dict]:
+    """Try sibling bringyour edges, then direct, when exits are flagged."""
+    variants = [opts]
+    proxy = opts.get("proxy") or ""
+    if "edge-" in proxy:
+        for edge in ("4", "7", "1"):
+            alt = re.sub(r"edge-\d+", "edge-" + edge, proxy)
+            if alt != proxy and all(v.get("proxy") != alt for v in variants):
+                variants.append({**opts, "proxy": alt})
+        if all(v.get("proxy") != "" for v in variants):
+            variants.append({**opts, "proxy": ""})
+    return variants
+
+
+def _ordered_proxy_variants(opts: dict, variants: list[dict] | None) -> list[dict]:
+    ordered = [opts]
+    for variant in variants or []:
+        if all((v.get("proxy") or "") != (variant.get("proxy") or "") for v in ordered):
+            ordered.append(variant)
+    return ordered
+
+
+def _freeshare_get_with_variants(
+    url: str, opts: dict, variants: list[dict] | None, referer: str = "", session=None
+):
+    last_blocked = None
+    last_err = None
+    for variant in _ordered_proxy_variants(opts, variants):
+        try:
+            resp = _http_get(url, variant, referer=referer, session=session)
+        except Exception as e:
+            last_err = e
+            debug("freeshare variant fetch failed:", str(e))
+            continue
+        if _is_freeshare_block_page(resp):
+            last_blocked = resp
+            debug("freeshare blocked on proxy exit, trying alternate proxy")
+            continue
+        return resp
+    if last_blocked is not None:
+        raise _FreeshareBlocked(
+            "freeshare blocked this proxy exit (HTTP %s)" % last_blocked.status_code
+        )
+    if last_err is not None:
+        raise last_err
+    raise _FreeshareBlocked("freeshare blocked this proxy exit")
+
+
+def _is_file_worker_url(url: str) -> bool:
+    low = (url or "").lower()
+    return low.startswith("http") and "file." in low and "workers.dev" in low
+
+
 def _find_chrome() -> str | None:
     for name in ("CHROME", "CHROMIUM", "GOOGLE_CHROME"):
         path = os.environ.get(name)
@@ -2353,7 +2424,7 @@ def _is_linkforge_browser_url(url: str) -> bool:
         FREESHARE_HOST in low
         or "remso.xyz" in low
         or "/safe.php" in low
-        or (low.startswith("http") and "file." in low and "workers.dev" in low)
+        or _is_file_worker_url(url)
         or bool(re.match(r"https?://(?:t|telegram)\.me/", low))
     )
 
@@ -3137,12 +3208,76 @@ def _vplink_handoff_destination(alias_url: str, opts: dict, session, trace: list
     return None
 
 
-def _finish_until_telegram(start_url: str, opts: dict, session, trace: list[dict]):
+def _safelink_alias_destination(
+    alias_url: str, opts: dict, session, resp=None, proxy_variants: list[dict] | None = None
+):
+    """Resolve a VPLINK-style safelink alias (e.g. arolinks.com/<code>).
+
+    The first hit is an "Opening Link" gate; reloading the same alias with the
+    gate as Referer returns the open page whose firstp payload wraps the next
+    freeshare hand-off. Decode that payload the same way as a vplink alias.
+    Some proxy exits are blocked by arolinks with a "VPN Detected" page, so try
+    the sibling edge proxies before giving up.
+    """
+    variants = _ordered_proxy_variants(
+        opts, proxy_variants if proxy_variants is not None else _linkforge_proxy_variants(opts)
+    )
+    for vi, variant in enumerate(variants):
+        alias_resp = resp if (resp is not None and vi == 0) else None
+        if alias_resp is None:
+            try:
+                alias_resp, _ = _get_following(alias_url, variant, session=session)
+            except Exception as e:
+                debug("safelink alias fetch failed:", str(e))
+                continue
+        html = (alias_resp.text or "").replace("\\/", "/")
+        low = html.lower()
+        if "vpn detected" in low or "just a moment" in low:
+            debug("safelink alias blocked on proxy exit")
+            continue
+        dest = _firstp_destination_any(html)
+        if dest:
+            return dest
+        gate = js_redirect_of(html)
+        if not gate:
+            continue
+        gate_url = urljoin(alias_url, gate)
+        try:
+            opened = _http_get(alias_url, variant, referer=gate_url, session=session)
+        except Exception as e:
+            debug("safelink alias gate fetch failed:", str(e))
+            continue
+        if opened.status_code in (301, 302, 303, 307, 308):
+            loc = opened.headers.get("Location")
+            if not loc:
+                continue
+            try:
+                opened, _ = _get_following(
+                    urljoin(alias_url, loc), variant, referer=alias_url, session=session
+                )
+            except Exception as e:
+                debug("safelink alias redirect fetch failed:", str(e))
+                continue
+        html = (opened.text or "").replace("\\/", "/")
+        dest = _firstp_destination_any(html)
+        if dest:
+            return dest
+        debug("safelink alias open page had no firstp destination (len", len(html), ")")
+    return None
+
+
+def _finish_until_telegram(
+    start_url: str, opts: dict, session, trace: list[dict],
+    proxy_variants: list[dict] | None = None,
+):
     """Follow freeshare /finish -> vplink -> /finish until a final redirect.
 
     Returns the per-code Telegram deep link (never a Catbox placeholder or an
     ad-group invite), or None when the worker rejects/fails the final token.
     """
+    variants = _ordered_proxy_variants(
+        opts, proxy_variants if proxy_variants is not None else _linkforge_proxy_variants(opts)
+    )
     cur = start_url
     for _ in range(8):
         try:
@@ -3158,9 +3293,22 @@ def _finish_until_telegram(start_url: str, opts: dict, session, trace: list[dict
                 return None
             cur = dest
             continue
+        if _is_safelink_alias_host(host):
+            trace.append({"hop": len(trace) + 1, "url": cur})
+            dest = _safelink_alias_destination(cur, opts, session, proxy_variants=variants)
+            if not dest:
+                debug("freeshare safelink alias had no firstp destination:", cur[:100])
+                return None
+            if CATBOX_RE.match(dest) or AD_INVITE_RE.match(dest):
+                debug("freeshare chain refused an ad/placeholder destination:", dest[:100])
+                return None
+            cur = dest
+            continue
         if host == FREESHARE_HOST and urlparse(cur).path.rstrip("/") == "/finish":
             trace.append({"hop": len(trace) + 1, "url": cur})
-            resp = _http_get(cur, opts, session=session)
+            resp = _freeshare_get_with_variants(
+                cur, opts, variants, session=session
+            )
             loc = resp.headers.get("Location")
             if resp.status_code in (301, 302, 303, 307, 308) and loc:
                 nxt = urljoin(cur, loc)
@@ -3177,7 +3325,9 @@ def _finish_until_telegram(start_url: str, opts: dict, session, trace: list[dict
                 if m:
                     cont = urljoin(cur, html_unescape(m.group(1)).replace("&amp;", "&"))
                     trace.append({"hop": len(trace) + 1, "url": cont})
-                    r2 = _http_get(cont, opts, referer=cur, session=session)
+                    r2 = _freeshare_get_with_variants(
+                        cont, opts, variants, referer=cur, session=session
+                    )
                     loc2 = r2.headers.get("Location")
                     if r2.status_code in (301, 302, 303, 307, 308) and loc2:
                         nxt = urljoin(cont, loc2)
@@ -3210,14 +3360,23 @@ def _finish_until_telegram(start_url: str, opts: dict, session, trace: list[dict
     return None
 
 
-def _resolve_freeshare_token(token: str, opts: dict, trace: list[dict]):
+def _resolve_freeshare_token(
+    token: str, opts: dict, trace: list[dict], proxy_variants: list[dict] | None = None
+):
     """freeshare token -> partner rotation/finish -> final destination."""
     # safe.php sets cookies that the host root checks before rendering the
     # step page; a shared session is required. The vplink path also keeps its
     # freeshare cookies in this session for the `/finish` returns.
+    variants = _ordered_proxy_variants(
+        opts, proxy_variants if proxy_variants is not None else _linkforge_proxy_variants(opts)
+    )
     session = requests.Session()
     freeshare_url = f"https://{FREESHARE_HOST}/?token={token}"
     resp = _http_get(freeshare_url, opts, session=session)
+    if _is_freeshare_block_page(resp):
+        raise _FreeshareBlocked(
+            "freeshare token blocked this proxy exit (HTTP %s)" % resp.status_code
+        )
     loc = resp.headers.get("Location")
     if resp.status_code not in (301, 302, 303, 307, 308) or not loc:
         debug("freeshare token miss:", resp.status_code, len(resp.text or ""))
@@ -3227,14 +3386,29 @@ def _resolve_freeshare_token(token: str, opts: dict, trace: list[dict]):
     loc_host = (urlparse(loc_url).hostname or "").lower()
     if loc_host == "vplink.in" or loc_host.endswith(".vplink.in"):
         trace.append({"hop": len(trace) + 1, "url": loc_url})
-        final = _finish_until_telegram(loc_url, opts, session, trace)
+        final = _finish_until_telegram(loc_url, opts, session, trace, variants)
         if final:
             debug("freeshare vplink chain ->", final)
         else:
             debug("freeshare vplink chain did not produce a final destination")
         return final
     if loc_host == FREESHARE_HOST and "/finish" in urlparse(loc_url).path:
-        final = _finish_until_telegram(loc_url, opts, session, trace)
+        final = _finish_until_telegram(loc_url, opts, session, trace, variants)
+        return final
+    if _is_safelink_alias_host(loc_host):
+        trace.append({"hop": len(trace) + 1, "url": loc_url})
+        dest = _safelink_alias_destination(loc_url, opts, session, proxy_variants=variants)
+        if not dest:
+            debug("freeshare safelink alias had no firstp destination")
+            return None
+        if CATBOX_RE.match(dest) or AD_INVITE_RE.match(dest):
+            debug("freeshare chain refused an ad/placeholder destination:", dest[:100])
+            return None
+        final = _finish_until_telegram(dest, opts, session, trace, variants)
+        if final:
+            debug("freeshare safelink chain ->", final)
+        else:
+            debug("freeshare safelink chain did not produce a final destination")
         return final
 
     remso_url = loc_url
@@ -3343,6 +3517,19 @@ def _linkforge_result(final: str, trace: list[dict], via: str = "linkforge", ad_
             "trace": trace,
             "error": "LinkForge chain ended at an ad-group invite; no per-code destination was found",
             "ad_url": final,
+        }
+    if re.match(
+        r"^https?://(?:[^/]+\.)?(?:arolinks\.com|freeshare\.thankyoucloudflare\.workers\.dev|vplink\.in|remso\.xyz)/",
+        final,
+        re.I,
+    ):
+        debug("linkforge intermediate page rejected:", final)
+        return {
+            "ok": False,
+            "url": None,
+            "steps": len(trace),
+            "trace": trace,
+            "error": "LinkForge chain stopped at an intermediate page: " + final,
         }
     result = {"ok": True, "url": final, "via": via, "steps": len(trace), "trace": trace}
     start = _telegram_start(final)
@@ -3709,32 +3896,46 @@ def _resolve_linkforge(start: str, opts: dict) -> dict:
         debug("linkforge api handoff:", handoff[:140])
 
     # Resolve the freeshare hand-off over HTTP before paying for the browser.
-    # Newer freeshare tokens redirect to vplink; the worker's /finish hand-offs
+    # Newer freeshare tokens redirect to arolinks.com safelink aliases whose
+    # firstp payload wraps /finish hand-offs; the worker's /finish responses
     # carry the per-code Telegram deep link, so walk them directly.
+    proxy_variants = _linkforge_proxy_variants(opts)
     if handoff and _is_safelink_family(handoff):
         token = parse_qs(urlparse(handoff).query).get("token", [None])[0]
         if token:
-            early_trace = list(trace)
-            try:
-                early_final = _resolve_freeshare_token(token, opts, early_trace)
-            except Exception as e:
-                debug("freeshare early attempt error:", str(e))
-                early_final = None
-            if early_final:
-                trace[:] = early_trace
-                return _linkforge_result(early_final, trace)
-            if any(
-                "vplink.in" in (h.get("url") or "") or "/finish?" in (h.get("url") or "")
-                for h in early_trace
-            ):
-                trace[:] = early_trace
-                return {
-                    "ok": False,
-                    "url": None,
-                    "steps": len(trace),
-                    "trace": trace,
-                    "error": "freeshare vplink chain did not return a per-code destination (final /finish rejected the token)",
-                }
+            early_final = None
+            for vi, variant in enumerate(proxy_variants):
+                early_trace = list(trace)
+                try:
+                    early_final = _resolve_freeshare_token(
+                        token, variant, early_trace, proxy_variants=proxy_variants
+                    )
+                except _FreeshareBlocked as e:
+                    debug("freeshare exit blocked:", str(e))
+                    if vi + 1 < len(proxy_variants):
+                        debug("freeshare: retrying via alternate edge proxy")
+                        time.sleep(0.4)
+                    continue
+                except Exception as e:
+                    debug("freeshare early attempt error:", str(e))
+                    early_final = None
+                    continue
+                if early_final:
+                    trace[:] = early_trace
+                    return _linkforge_result(early_final, trace)
+                if any(
+                    "vplink.in" in (h.get("url") or "")
+                    or "/finish?" in (h.get("url") or "")
+                    for h in early_trace
+                ):
+                    trace[:] = early_trace
+                    return {
+                        "ok": False,
+                        "url": None,
+                        "steps": len(trace),
+                        "trace": trace,
+                        "error": "freeshare/safelink chain did not return a per-code destination (final /finish rejected the token)",
+                    }
 
     # The API walk already fetched and validated the LinkForge page when it
     # produced a hand-off; skip the duplicate preflight in that case.
@@ -3801,19 +4002,26 @@ def _resolve_linkforge(start: str, opts: dict) -> dict:
             token = url.split("token=", 1)[1].split("&", 1)[0]
         if _is_telegram_url(url):
             telegram_url = url
-        elif _is_linkforge_browser_url(url):
+        elif _is_file_worker_url(url):
             direct = url
 
     if token:
-        # The safelink host rotates per visit and one branch
-        # (bhadohimusic.in.net) returns an empty REDIRECT_URL. Re-visiting the
-        # freeshare token picks another host; a handful of tries is enough.
+        # The safelink host rotates per visit and flag some proxy exits; rotate
+        # sibling edges while walking the freeshare/safelink hand-off.
         base_trace = list(trace)
         last_trace = base_trace
         for attempt in range(6):
             attempt_trace = list(base_trace)
+            variant = proxy_variants[attempt % len(proxy_variants)]
+            blocked = False
             try:
-                final = _resolve_freeshare_token(token, opts, attempt_trace)
+                final = _resolve_freeshare_token(
+                    token, variant, attempt_trace, proxy_variants=proxy_variants
+                )
+            except _FreeshareBlocked as e:
+                debug("freeshare exit blocked:", str(e))
+                final = None
+                blocked = True
             except Exception as e:
                 debug("freeshare attempt error:", str(e))
                 final = None
@@ -3821,8 +4029,9 @@ def _resolve_linkforge(start: str, opts: dict) -> dict:
             if final:
                 trace[:] = attempt_trace
                 return _linkforge_result(final, trace)
-            if any(
-                "vplink.in" in (h.get("url") or "") or "/finish?" in (h.get("url") or "")
+            if not blocked and any(
+                "vplink.in" in (h.get("url") or "")
+                or "/finish?" in (h.get("url") or "")
                 for h in attempt_trace
             ):
                 trace[:] = attempt_trace

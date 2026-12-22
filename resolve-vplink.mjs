@@ -24,12 +24,15 @@
 //
 // LinkForge links (https://url.shortners.workers.dev/<code>) hide the target
 // behind a Cloudflare Turnstile. The default path solves that widget through
-// the resolvr API (~1.5s) and walks freeshare -> remso -> safelink over plain
-// HTTP, including the safelink's own Turnstile. If the API is unavailable
-// (--no-resolvr) or the HTTP walk dead-ends, the resolver launches a normal
-// Chromium under Xvfb, reads the freeshare URL from Chrome's History, then
-// drives the same chain with CDP. Per-code destinations come from freeshare
-// /finish hand-offs; ad-group invites and Catbox placeholders are rejected.
+// the local solver or the resolvr API (~1.5s) and walks the freeshare ->
+// (vplink | arolinks) -> /finish chain over plain HTTP, including safelink
+// Turnstile pages. If the API is unavailable (--no-resolvr) or the HTTP walk
+// dead-ends, the resolver launches a normal Chromium under Xvfb, reads the
+// freeshare URL from Chrome's History, then drives the same chain with CDP.
+// Per-code destinations come from freeshare /finish hand-offs; ad-group
+// invites, Catbox placeholders and intermediate safelink URLs are rejected.
+// Bringyour exits are rotated per host because freeshare and arolinks can flag
+// different edges, with a direct fallback when every edge is blocked.
 //
 // leourl.com links are iPhone-only five-step unlocks. The resolver follows the
 // iPhone web flow, solves the first step's Turnstile with the local solver,
@@ -57,13 +60,17 @@
 import vm from 'node:vm';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.5';
+const VERSION = '1.8.6';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -163,11 +170,13 @@ function storeJSCookies(html) {
 
 // Node's built-in fetch reads NODE_USE_ENV_PROXY and HTTP(S)_PROXY once, at
 // process startup (when the global dispatcher is created). A runtime assignment
-// has no effect, so the CLI re-execs itself once with these variables set; this
-// keeps Node behaving like the Python resolver, which passes the same proxy per
-// request. Localhost stays direct so the warm Turnstile solver is reachable.
+// has no effect, so the CLI re-execs itself once with these variables set for
+// the fetch paths that still rely on built-in fetch. Page/API-chain requests
+// use proxyFetch below, which accepts opts.proxy per request and therefore can
+// rotate edge exits per host. Localhost stays direct so the warm Turnstile
+// solver is reachable.
 function resolveProxy(opts) {
-  if (opts.proxy) return opts.proxy;
+  if (opts.proxy !== undefined && opts.proxy !== null) return opts.proxy || '';
   for (const name of [
     'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy',
     'ALL_PROXY', 'all_proxy',
@@ -202,11 +211,215 @@ function proxyEnv(proxy, base = process.env) {
   return env;
 }
 
+// Node's built-in fetch fixes its proxy at process startup, but the ad chain
+// needs to rotate sibling edge exits per host (freeshare and arolinks often
+// disagree on which edge is clean). This small HTTP(S)/CONNECT client honors
+// opts.proxy per request so retries can switch edges without restarting.
+function waitSocketEvent(sock, event, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => done(new Error(`timeout waiting for ${event}`)), timeoutMs);
+    const onEvent = (...args) => done(null, args);
+    const onErr = (err) => done(err);
+    const onClose = () => done(new Error(`socket closed before ${event}`));
+    function done(err, value) {
+      clearTimeout(timer);
+      sock.off(event, onEvent);
+      sock.off('error', onErr);
+      sock.off('close', onClose);
+      if (err) reject(err);
+      else resolve(value);
+    }
+    sock.once(event, onEvent);
+    sock.once('error', onErr);
+    sock.once('close', onClose);
+  });
+}
+
+async function openProxyTunnel(proxy, targetHost, targetPort, tlsTarget, timeoutMs) {
+  let p;
+  try {
+    p = new URL(proxy);
+  } catch {
+    throw new Error(`invalid proxy URL: ${proxy}`);
+  }
+  const phost = p.hostname;
+  const pport = Number(p.port || (p.protocol === 'https:' ? 443 : 80));
+  let sock = null;
+  try {
+    if (p.protocol === 'https:') {
+      sock = tls.connect({
+        host: phost,
+        port: pport,
+        ...(net.isIP(phost) ? {} : { servername: phost }),
+        ALPNProtocols: ['http/1.1'],
+      });
+      await waitSocketEvent(sock, 'secureConnect', timeoutMs);
+    } else if (p.protocol === 'http:') {
+      sock = net.connect({ host: phost, port: pport });
+      await waitSocketEvent(sock, 'connect', timeoutMs);
+    } else {
+      throw new Error(`unsupported proxy protocol: ${p.protocol}`);
+    }
+    let auth = '';
+    if (p.username || p.password) {
+      const cred = Buffer.from(
+        `${decodeURIComponent(p.username)}:${decodeURIComponent(p.password)}`,
+      ).toString('base64');
+      auth = `Proxy-Authorization: Basic ${cred}\r\n`;
+    }
+    sock.write(
+      `CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\n` +
+        `Host: ${targetHost}:${targetPort}\r\n${auth}\r\n`,
+    );
+    let buf = Buffer.alloc(0);
+    const deadline = Date.now() + timeoutMs;
+    while (!buf.includes('\r\n\r\n')) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('proxy CONNECT timeout');
+      const [chunk] = await waitSocketEvent(sock, 'data', remaining);
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length > 65536) throw new Error('proxy CONNECT response too large');
+    }
+    const idx = buf.indexOf('\r\n\r\n');
+    const head = buf.subarray(0, idx).toString('latin1');
+    if (!/^HTTP\/1\.[01] 200/.test(head)) {
+      throw new Error('proxy CONNECT failed: ' + head.slice(0, 120));
+    }
+    const rest = buf.subarray(idx + 4);
+    if (rest.length) sock.unshift(rest);
+    // Keep a listener attached while the TLS layer takes ownership so a late
+    // outer-socket error cannot become an unhandled exception.
+    sock.on('error', () => {});
+    if (!tlsTarget) return sock;
+    const inner = tls.connect({
+      socket: sock,
+      ...(net.isIP(targetHost) ? {} : { servername: targetHost }),
+      ALPNProtocols: ['http/1.1'],
+    });
+    await waitSocketEvent(inner, 'secureConnect', timeoutMs);
+    return inner;
+  } catch (e) {
+    try {
+      sock?.destroy();
+    } catch {}
+    throw e;
+  }
+}
+
+function decodeResponseBody(buf, encoding) {
+  const enc = (encoding || '').toLowerCase().trim();
+  try {
+    if (enc === 'gzip' || enc === 'x-gzip') return zlib.gunzipSync(buf);
+    if (enc === 'deflate') return zlib.inflateSync(buf);
+    if (enc === 'br') return zlib.brotliDecompressSync(buf);
+  } catch {}
+  return buf;
+}
+
+function rawResponse(url, status, nodeHeaders, body) {
+  const headers = new Map();
+  for (const [k, v] of Object.entries(nodeHeaders || {})) {
+    if (v === undefined) continue;
+    headers.set(k.toLowerCase(), Array.isArray(v) ? v.map(String) : [String(v)]);
+  }
+  const text = async () => body.toString('utf8');
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    url,
+    headers: {
+      get(name) {
+        const v = headers.get(String(name).toLowerCase());
+        return v ? v.join(', ') : null;
+      },
+      getSetCookie() {
+        return headers.get('set-cookie') || [];
+      },
+    },
+    text,
+    json: async () => JSON.parse(await text()),
+  };
+}
+
+async function proxyFetch(url, init, opts) {
+  const u = new URL(url);
+  const isHttps = u.protocol === 'https:';
+  const targetPort = Number(u.port || (isHttps ? 443 : 80));
+  const targetHost = u.hostname;
+  const method = (init?.method || 'GET').toUpperCase();
+  const timeoutMs = Number(opts?.timeoutMs) || 20000;
+  const headers = {};
+  for (const [k, v] of Object.entries(init?.headers || {})) {
+    if (v !== undefined && v !== null) headers[k] = String(v);
+  }
+  const hasHeader = (name) =>
+    Object.keys(headers).some((k) => k.toLowerCase() === name.toLowerCase());
+  if (!hasHeader('Host')) headers.Host = u.host;
+  if (!hasHeader('Accept-Encoding')) headers['Accept-Encoding'] = 'identity';
+  const hasBody = init?.body !== undefined && init?.body !== null;
+  const body = hasBody
+    ? Buffer.isBuffer(init.body)
+      ? init.body
+      : Buffer.from(String(init.body))
+    : null;
+  if (body && !hasHeader('Content-Length')) headers['Content-Length'] = String(body.length);
+  const proxy = resolveProxy(opts || {});
+  const tunnel = proxy
+    ? await openProxyTunnel(proxy, targetHost, targetPort, isHttps, timeoutMs)
+    : null;
+  try {
+    return await new Promise((resolve, reject) => {
+      const reqBase = {
+        host: targetHost,
+        port: targetPort,
+        method,
+        path: u.pathname + u.search,
+        headers,
+      };
+      const onResponse = (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks);
+          const decoded = decodeResponseBody(raw, res.headers['content-encoding']);
+          resolve(rawResponse(url, res.statusCode || 0, res.headers, decoded));
+        });
+        res.on('error', reject);
+      };
+      let req;
+      if (tunnel) {
+        req = http.request({
+          ...reqBase,
+          createConnection: () => tunnel,
+        }, onResponse);
+      } else if (isHttps) {
+        req = https.request({ ...reqBase, agent: false }, onResponse);
+      } else {
+        req = http.request({ ...reqBase, agent: false }, onResponse);
+      }
+      req.setTimeout(timeoutMs, () => req.destroy(new Error('request timeout')));
+      req.on('error', (e) => {
+        try {
+          tunnel?.destroy();
+        } catch {}
+        reject(e);
+      });
+      if (body) req.write(body);
+      req.end();
+    });
+  } catch (e) {
+    try {
+      tunnel?.destroy();
+    } catch {}
+    throw e;
+  }
+}
+
 async function fetchPage(url, referer, opts, userAgent = UA) {
   let lastErr = null;
   for (let attempt = 0; attempt <= opts.retry5xx; attempt++) {
     try {
-      const res = await fetch(url, {
+      const res = await proxyFetch(url, {
         headers: {
           'User-Agent': userAgent,
           Accept:
@@ -216,9 +429,7 @@ async function fetchPage(url, referer, opts, userAgent = UA) {
           ...(referer ? { Referer: referer } : {}),
           ...(jar.size ? { Cookie: cookieHeader() } : {}),
         },
-        redirect: 'manual',
-        signal: AbortSignal.timeout(opts.timeoutMs),
-      });
+      }, opts);
       saveSetCookie(res.headers);
       const loc = res.headers.get('location');
       if (loc) return { kind: 'redirect', status: res.status, url: new URL(loc, url).href };
@@ -242,7 +453,7 @@ async function postForm(url, data, opts, referer = '', extraHeaders = {}) {
   let lastErr = null;
   for (let attempt = 0; attempt <= opts.retry5xx; attempt++) {
     try {
-      const res = await fetch(url, {
+      const res = await proxyFetch(url, {
         method: 'POST',
         headers: {
           'User-Agent': UA,
@@ -254,9 +465,7 @@ async function postForm(url, data, opts, referer = '', extraHeaders = {}) {
           ...extraHeaders,
         },
         body,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(opts.timeoutMs),
-      });
+      }, opts);
       saveSetCookie(res.headers);
       const loc = res.headers.get('location');
       if (loc) return { kind: 'redirect', status: res.status, url: new URL(loc, url).href };
@@ -814,13 +1023,41 @@ function isLinkforgeUrl(input) {
   }
 }
 
+class FreeshareBlocked extends Error {}
+
+function isFileWorkerUrl(url) {
+  const low = (url || '').toLowerCase();
+  return low.startsWith('http') && low.includes('file.') && low.includes('workers.dev');
+}
+
+function isSafelinkAliasHost(host) {
+  const h = (host || '').toLowerCase();
+  return h === 'arolinks.com' || h.endsWith('.arolinks.com');
+}
+
+function decodeBasicEntities(text) {
+  return String(text || '')
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_m, dec) => String.fromCodePoint(Number(dec)))
+    .replace(/&apos;|&#39;|&rsquo;/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .replace(/&amp;/gi, '&');
+}
+
+function isFreeshareBlockPage(page) {
+  if (!page || (page.status !== 403 && page.status !== 429)) return false;
+  const html = page.kind === 'html' ? page.html || '' : '';
+  const text = decodeBasicEntities(html).toLowerCase();
+  return text.includes("this link isn't working") || text.includes('this link isn’t working');
+}
+
 function isLinkforgeBrowserUrl(u) {
   const low = u.toLowerCase();
   return (
     low.includes(FREESHARE_HOST) ||
     low.includes('remso.xyz') ||
     low.includes('/safe.php') ||
-    (low.startsWith('http') && low.includes('file.') && low.includes('workers.dev')) ||
+    isFileWorkerUrl(u) ||
     /^https?:\/\/(?:t|telegram)\.me\//.test(low)
   );
 }
@@ -828,6 +1065,33 @@ function isLinkforgeBrowserUrl(u) {
 function isSafelinkFamily(url) {
   const low = (url || '').toLowerCase();
   return low.includes('freeshare') && low.includes('token=');
+}
+
+function linkforgeProxyVariants(opts) {
+  const variants = [opts];
+  const proxy = opts.proxy || '';
+  if (proxy.includes('edge-')) {
+    for (const edge of ['4', '7', '1']) {
+      const alt = proxy.replace(/edge-\d+/, 'edge-' + edge);
+      if (alt !== proxy && !variants.some((v) => (v.proxy || '') === alt)) {
+        variants.push({ ...opts, proxy: alt });
+      }
+    }
+    if (!variants.some((v) => (v.proxy || '') === '')) {
+      variants.push({ ...opts, proxy: '' });
+    }
+  }
+  return variants;
+}
+
+function orderedProxyVariants(opts, variants) {
+  const ordered = [opts];
+  for (const variant of variants || []) {
+    if (!ordered.some((v) => (v.proxy || '') === (variant.proxy || ''))) {
+      ordered.push(variant);
+    }
+  }
+  return ordered;
 }
 
 function findChrome() {
@@ -1505,7 +1769,109 @@ async function vplinkHandoffDestination(aliasUrl, opts, trace) {
   return null;
 }
 
-async function finishUntilTelegram(startUrl, opts, trace) {
+async function getFollowing(url, opts, referer = '') {
+  let cur = url;
+  let ref = referer;
+  let page = null;
+  for (let i = 0; i < 4; i += 1) {
+    page = await fetchPage(cur, ref, opts);
+    if (page.kind === 'redirect') {
+      ref = cur;
+      cur = page.url;
+      continue;
+    }
+    break;
+  }
+  return { page, url: cur };
+}
+
+async function safelinkAliasDestination(
+  aliasUrl, opts, trace, initialResp = null, proxyVariants = null
+) {
+  const variants = orderedProxyVariants(
+    opts,
+    proxyVariants !== null ? proxyVariants : linkforgeProxyVariants(opts),
+  );
+  for (let vi = 0; vi < variants.length; vi += 1) {
+    const variant = variants[vi];
+    let page = vi === 0 && initialResp ? initialResp : null;
+    if (!page) {
+      try {
+        page = (await getFollowing(aliasUrl, variant)).page;
+      } catch (e) {
+        debug('safelink alias fetch failed:', e.message);
+        continue;
+      }
+    }
+    let html = (page.kind === 'html' ? page.html || '' : '').replace(/\\\//g, '/');
+    let low = html.toLowerCase();
+    if (low.includes('vpn detected') || low.includes('just a moment')) {
+      debug('safelink alias blocked on proxy exit');
+      continue;
+    }
+    let dest = firstpAnyUrl(html);
+    if (dest) return dest;
+    const gate = jsRedirectOf(html);
+    if (!gate) continue;
+    const gateUrl = new URL(gate, aliasUrl).href;
+    let opened;
+    try {
+      opened = await fetchPage(aliasUrl, gateUrl, variant);
+    } catch (e) {
+      debug('safelink alias gate fetch failed:', e.message);
+      continue;
+    }
+    if (opened.kind === 'redirect') {
+      try {
+        opened = (
+          await getFollowing(opened.url, variant, aliasUrl)
+        ).page;
+      } catch (e) {
+        debug('safelink alias redirect fetch failed:', e.message);
+        continue;
+      }
+    }
+    html = (opened.kind === 'html' ? opened.html || '' : '').replace(/\\\//g, '/');
+    dest = firstpAnyUrl(html);
+    if (dest) return dest;
+    debug('safelink alias open page had no firstp destination (len', html.length, ')');
+  }
+  return null;
+}
+
+async function freeshareFetchWithVariants(url, opts, variants, referer = '') {
+  let lastBlocked = null;
+  let lastErr = null;
+  for (const variant of orderedProxyVariants(opts, variants)) {
+    let page;
+    try {
+      page = await fetchPage(url, referer, variant);
+    } catch (e) {
+      lastErr = e;
+      debug('freeshare variant fetch failed:', e.message);
+      continue;
+    }
+    if (isFreeshareBlockPage(page)) {
+      lastBlocked = page;
+      debug('freeshare blocked on proxy exit, trying alternate proxy');
+      continue;
+    }
+    return page;
+  }
+  if (lastBlocked) {
+    throw new FreeshareBlocked(
+      `freeshare blocked this proxy exit (HTTP ${lastBlocked.status})`,
+    );
+  }
+  if (lastErr) throw lastErr;
+  throw new FreeshareBlocked('freeshare blocked this proxy exit');
+}
+
+async function finishUntilTelegram(startUrl, opts, trace, proxyVariants = null) {
+  const variants = orderedProxyVariants(
+    opts,
+    proxyVariants !== null ? proxyVariants : linkforgeProxyVariants(opts),
+  );
   let cur = startUrl;
   for (let step = 0; step < 8; step += 1) {
     let host = '';
@@ -1524,12 +1890,29 @@ async function finishUntilTelegram(startUrl, opts, trace) {
       cur = dest;
       continue;
     }
+    if (isSafelinkAliasHost(host)) {
+      trace.push({ hop: trace.length + 1, url: cur });
+      const dest = await safelinkAliasDestination(
+        cur, opts, trace, null, variants,
+      );
+      if (!dest) {
+        debug('freeshare safelink alias had no firstp destination:', cur.slice(0, 100));
+        return null;
+      }
+      if (/^https?:\/\/files\.catbox\.moe\//i.test(dest) || AD_INVITE_RE.test(dest)) {
+        debug('freeshare chain refused an ad/placeholder destination:', dest.slice(0, 100));
+        return null;
+      }
+      cur = dest;
+      continue;
+    }
     if (host === FREESHARE_HOST && new URL(cur).pathname.replace(/\/$/, '') === '/finish') {
       trace.push({ hop: trace.length + 1, url: cur });
       let page;
       try {
-        page = await fetchPage(cur, '', opts);
+        page = await freeshareFetchWithVariants(cur, opts, variants);
       } catch (e) {
+        if (e instanceof FreeshareBlocked) throw e;
         debug('freeshare finish fetch failed:', e.message);
         return null;
       }
@@ -1551,8 +1934,9 @@ async function finishUntilTelegram(startUrl, opts, trace) {
           trace.push({ hop: trace.length + 1, url: cont });
           let r2;
           try {
-            r2 = await fetchPage(cont, cur, opts);
+            r2 = await freeshareFetchWithVariants(cont, opts, variants, cur);
           } catch (e) {
+            if (e instanceof FreeshareBlocked) throw e;
             debug('freeshare recover fetch failed:', e.message);
             return null;
           }
@@ -1586,9 +1970,18 @@ async function finishUntilTelegram(startUrl, opts, trace) {
   return null;
 }
 
-async function resolveFreeshareToken(token, opts, trace) {
+async function resolveFreeshareToken(token, opts, trace, proxyVariants = null) {
+  const variants = orderedProxyVariants(
+    opts,
+    proxyVariants !== null ? proxyVariants : linkforgeProxyVariants(opts),
+  );
   const freeshareUrl = `https://${FREESHARE_HOST}/?token=${token}`;
   const page = await fetchPage(freeshareUrl, '', opts);
+  if (isFreeshareBlockPage(page)) {
+    throw new FreeshareBlocked(
+      `freeshare token blocked this proxy exit (HTTP ${page.status})`,
+    );
+  }
   if (page.kind !== 'redirect') return null;
 
   let host = '';
@@ -1597,7 +1990,7 @@ async function resolveFreeshareToken(token, opts, trace) {
   } catch {}
   if (host === 'vplink.in' || host.endsWith('.vplink.in')) {
     trace.push({ hop: trace.length + 1, url: page.url });
-    const final = await finishUntilTelegram(page.url, opts, trace);
+    const final = await finishUntilTelegram(page.url, opts, trace, variants);
     if (final) debug('freeshare vplink chain ->', final);
     else debug('freeshare vplink chain did not produce a final destination');
     return final;
@@ -1608,8 +2001,24 @@ async function resolveFreeshareToken(token, opts, trace) {
       pathname = new URL(page.url).pathname;
     } catch {}
     if (pathname.includes('/finish')) {
-      return finishUntilTelegram(page.url, opts, trace);
+      return finishUntilTelegram(page.url, opts, trace, variants);
     }
+  }
+  if (isSafelinkAliasHost(host)) {
+    trace.push({ hop: trace.length + 1, url: page.url });
+    const dest = await safelinkAliasDestination(page.url, opts, trace, null, variants);
+    if (!dest) {
+      debug('freeshare safelink alias had no firstp destination');
+      return null;
+    }
+    if (/^https?:\/\/files\.catbox\.moe\//i.test(dest) || AD_INVITE_RE.test(dest)) {
+      debug('freeshare chain refused an ad/placeholder destination:', dest.slice(0, 100));
+      return null;
+    }
+    const final = await finishUntilTelegram(dest, opts, trace, variants);
+    if (final) debug('freeshare safelink chain ->', final);
+    else debug('freeshare safelink chain did not produce a final destination');
+    return final;
   }
 
   const remsoUrl = page.url;
@@ -1655,6 +2064,20 @@ function linkforgeResult(final, trace, via = 'linkforge', adUrl = null) {
       trace,
       error: 'LinkForge chain ended at an ad-group invite; no per-code destination was found',
       ad_url: final,
+    };
+  }
+  if (
+    /^https?:\/\/(?:[^/]+\.)?(?:arolinks\.com|freeshare\.thankyoucloudflare\.workers\.dev|vplink\.in|remso\.xyz)\//i.test(
+      final,
+    )
+  ) {
+    debug('linkforge intermediate page rejected:', final);
+    return {
+      ok: false,
+      url: null,
+      steps: trace.length,
+      trace,
+      error: 'LinkForge chain stopped at an intermediate page: ' + final,
     };
   }
   const result = { ok: true, url: final, via, steps: trace.length, trace };
@@ -2120,32 +2543,54 @@ async function resolveLinkforge(start, opts) {
   }
 
   // Resolve the freeshare hand-off over HTTP before paying for the browser.
-  // Newer freeshare tokens redirect to vplink; the worker's /finish hand-offs
+  // Newer freeshare tokens redirect to arolinks.com safelink aliases whose
+  // firstp payload wraps /finish hand-offs; the worker's /finish responses
   // carry the per-code Telegram deep link, so walk them directly.
+  const proxyVariants = linkforgeProxyVariants(opts);
   if (handoff && isSafelinkFamily(handoff)) {
     const token = new URL(handoff).searchParams.get('token');
     if (token) {
-      const earlyTrace = trace.slice();
-      try {
-        const earlyFinal = await resolveFreeshareToken(token, opts, earlyTrace);
-        if (earlyFinal) return linkforgeResult(earlyFinal, earlyTrace, 'linkforge');
-      } catch (e) {
-        debug('freeshare early attempt error:', e.message);
-      }
-      if (
-        earlyTrace.some(
-          (h) => (h.url || '').includes('vplink.in') || (h.url || '').includes('/finish?'),
-        )
-      ) {
-        trace.splice(0, trace.length, ...earlyTrace);
-        return {
-          ok: false,
-          url: null,
-          steps: trace.length,
-          trace,
-          error:
-            'freeshare vplink chain did not return a per-code destination (final /finish rejected the token)',
-        };
+      let earlyFinal = null;
+      for (let vi = 0; vi < proxyVariants.length; vi += 1) {
+        const variant = proxyVariants[vi];
+        const earlyTrace = trace.slice();
+        try {
+          earlyFinal = await resolveFreeshareToken(
+            token, variant, earlyTrace, proxyVariants,
+          );
+        } catch (e) {
+          if (e instanceof FreeshareBlocked) {
+            debug('freeshare exit blocked:', e.message);
+            if (vi + 1 < proxyVariants.length) {
+              debug('freeshare: retrying via alternate edge proxy');
+              await sleep(400);
+            }
+            earlyFinal = null;
+            continue;
+          }
+          debug('freeshare early attempt error:', e.message);
+          earlyFinal = null;
+          continue;
+        }
+        if (earlyFinal) {
+          trace.splice(0, trace.length, ...earlyTrace);
+          return linkforgeResult(earlyFinal, trace, 'linkforge');
+        }
+        if (
+          earlyTrace.some(
+            (h) => (h.url || '').includes('vplink.in') || (h.url || '').includes('/finish?'),
+          )
+        ) {
+          trace.splice(0, trace.length, ...earlyTrace);
+          return {
+            ok: false,
+            url: null,
+            steps: trace.length,
+            trace,
+            error:
+              'freeshare/safelink chain did not return a per-code destination (final /finish rejected the token)',
+          };
+        }
       }
     }
   }
@@ -2234,19 +2679,38 @@ async function resolveLinkforge(start, opts) {
       token = u.split('token=')[1].split('&')[0];
     }
     if (isTelegramUrl(u)) telegramUrl = u;
-    else if (isLinkforgeBrowserUrl(u)) direct = u;
+    else if (isFileWorkerUrl(u)) direct = u;
   }
 
   if (token) {
+    // The safelink host rotates per visit and flag some proxy exits; rotate
+    // sibling edges while walking the freeshare/safelink hand-off.
+    const baseTrace = trace.slice();
+    let lastTrace = baseTrace;
     for (let attempt = 0; attempt < 6; attempt++) {
-      const attemptTrace = trace.slice();
+      const attemptTrace = baseTrace.slice();
+      const variant = proxyVariants[attempt % proxyVariants.length];
+      let blocked = false;
+      let final = null;
       try {
-        const final = await resolveFreeshareToken(token, opts, attemptTrace);
-        if (final) return linkforgeResult(final, attemptTrace, 'linkforge', adUrl);
+        final = await resolveFreeshareToken(
+          token, variant, attemptTrace, proxyVariants,
+        );
       } catch (e) {
-        debug('freeshare attempt error:', e.message);
+        if (e instanceof FreeshareBlocked) {
+          debug('freeshare exit blocked:', e.message);
+          blocked = true;
+        } else {
+          debug('freeshare attempt error:', e.message);
+        }
+      }
+      lastTrace = attemptTrace;
+      if (final) {
+        trace.splice(0, trace.length, ...attemptTrace);
+        return linkforgeResult(final, trace, 'linkforge', adUrl);
       }
       if (
+        !blocked &&
         attemptTrace.some(
           (h) => (h.url || '').includes('vplink.in') || (h.url || '').includes('/finish?'),
         )
@@ -2257,6 +2721,7 @@ async function resolveLinkforge(start, opts) {
       debug('freeshare attempt', attempt + 1, 'hit a dead branch');
       if (attempt < 5) await sleep(400);
     }
+    trace.splice(0, trace.length, ...lastTrace);
   }
 
   if (direct) {
@@ -2410,11 +2875,7 @@ async function leourlFetch(url, referer, opts) {
   let lastErr = null;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const res = await fetch(url, {
-        headers,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(opts.timeoutMs),
-      });
+      const res = await proxyFetch(url, { headers }, opts);
       saveSetCookie(res.headers);
       const loc = res.headers.get('location');
       if (loc) return { kind: 'redirect', status: res.status, url: new URL(loc, url).href };
@@ -2439,13 +2900,11 @@ async function leourlPost(url, data, referer, origin, opts) {
     ...(origin ? { Origin: origin } : {}),
     ...(jar.size ? { Cookie: cookieHeader() } : {}),
   };
-  const res = await fetch(url, {
+  const res = await proxyFetch(url, {
     method: 'POST',
     headers,
     body: new URLSearchParams(data).toString(),
-    redirect: 'manual',
-    signal: AbortSignal.timeout(opts.timeoutMs),
-  });
+  }, opts);
   saveSetCookie(res.headers);
   const loc = res.headers.get('location');
   if (loc) return { kind: 'redirect', status: res.status, url: new URL(loc, url).href };
@@ -3261,11 +3720,7 @@ async function linksflysFetch(url, referer, opts) {
         ...(referer ? { Referer: referer } : {}),
         ...(jar.size ? { Cookie: cookieHeader() } : {}),
       };
-      const res = await fetch(url, {
-        headers,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(opts.timeoutMs),
-      });
+      const res = await proxyFetch(url, { headers }, opts);
       saveSetCookie(res.headers);
       const loc = res.headers.get('location');
       if (loc) return { kind: 'redirect', status: res.status, url: new URL(loc, url).href };
@@ -3290,13 +3745,11 @@ async function linksflysPost(url, data, referer, origin, opts) {
     'X-Requested-With': 'XMLHttpRequest',
     ...(jar.size ? { Cookie: cookieHeader() } : {}),
   };
-  const res = await fetch(url, {
+  const res = await proxyFetch(url, {
     method: 'POST',
     headers,
     body: new URLSearchParams(data).toString(),
-    redirect: 'manual',
-    signal: AbortSignal.timeout(opts.timeoutMs),
-  });
+  }, opts);
   saveSetCookie(res.headers);
   const loc = res.headers.get('location');
   if (loc) return { kind: 'redirect', status: res.status, url: new URL(loc, url).href };
