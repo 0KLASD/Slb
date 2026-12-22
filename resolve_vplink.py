@@ -93,7 +93,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.4"
+VERSION = "1.8.5"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -969,14 +969,16 @@ def _is_linkforge_url(url: str) -> bool:
 #
 # Both the landing /cl script and the step /c script fingerprint an iPhone
 # with a per-load script; each injects the hash and the JSON device string it
-# hashes. The first step also needs a Turnstile token. We use the iPhone UA
-# for every request, solve Turnstile with the normal local solver, and compute
-# the scripts' device hashes locally. Direct datacenter IPs are rejected with
-# "Bot detected"; the built-in proxy is required. The device timezone must
-# match the proxy exit country or the landing POST gets "Turn off your VPN".
+# hashes. Newer landing scripts add mediaDevices counts, speech voices and a
+# WebGL extension hash to the device JSON (12 strings). The first step also
+# needs a Turnstile token. We use a current iPhone UA for every request, solve
+# Turnstile with the normal local solver, and compute the scripts' device
+# hashes locally. Direct datacenter IPs are rejected with "Bot detected"; the
+# built-in proxy is required. The device timezone must match the proxy exit
+# country or the landing POST gets a VPN verification page.
 LEOURL_UA = (
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
-    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 "
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 "
     "Mobile/15E148 Safari/604.1"
 )
 LEOURL_MAX_STEPS = 12
@@ -1007,6 +1009,7 @@ def _leourl_page_error(resp, where: str) -> str | None:
     low = text.lower()
     if (
         "turn off your vpn" in low
+        or "turn off vpn" in low
         or "vpn or proxy" in low
         or "vpn detected" in low
     ):
@@ -1276,11 +1279,16 @@ LEOURL_DEVICE_PROFILES = (
 )
 
 
-def _leourl_device_string(profile=None) -> str:
+def _leourl_device_string(profile=None, extended: bool = False) -> str:
     """JSON.stringify() of the iPhone device fields (all strings)."""
     import json as _json
 
-    return _json.dumps(list(profile or LEOURL_DEVICE_PROFILES[0]), separators=(",", ":"))
+    fields = list(profile or LEOURL_DEVICE_PROFILES[0])
+    if extended and len(fields) == 9:
+        # Newer fingerprint scripts also hash mediaDevices counts, speech
+        # voices and the WebGL extension hash.
+        fields.extend(["0.0.0", "0", "n"])
+    return _json.dumps(fields, separators=(",", ":"))
 
 
 def _leourl_fingerprint_fields(script: str, device: str | None = None):
@@ -1293,15 +1301,28 @@ def _leourl_fingerprint_fields(script: str, device: str | None = None):
     """
     page = _leourl_decode_script(script)
     lines = page.splitlines()
+    extended = "enumerateDevices" in page and "speechSynthesis" in page
     if device is None:
-        device = _leourl_device_string()
+        device = _leourl_device_string(extended=extended)
+    elif extended:
+        try:
+            import json as _json
+
+            fields = _json.loads(device)
+            if isinstance(fields, list) and len(fields) == 9:
+                fields.extend(["0.0.0", "0", "n"])
+                device = _json.dumps(fields, separators=(",", ":"))
+        except Exception:
+            pass
 
     pairs = []
     for m in re.finditer(
-        r"""\.name\s*=\s*(["'])([^"']+)\1\s*;\s*[A-Za-z_$][\w$]*\s*\.value\s*=\s*(\w+)""",
+        r"""\.name\s*=\s*(["'])([^"']+)\1""",
         page,
     ):
-        pairs.append([m.group(2), m.group(3)])
+        tail = page[m.end():m.end() + 300]
+        val = re.search(r"""\.value\s*=\s*(\w+)""", tail)
+        pairs.append([m.group(2), val.group(1) if val else None])
     if not pairs:
         for m in re.finditer(
             r"""setAttribute\(\s*["']name["']\s*,\s*(["'])([^"']+)\1\s*\)""",
@@ -1311,45 +1332,101 @@ def _leourl_fingerprint_fields(script: str, device: str | None = None):
             val = re.search(r"""\.value\s*=\s*(\w+)""", tail)
             if val:
                 pairs.append([m.group(2), val.group(1)])
-        if not pairs:
-            m = re.search(r"""\.name\s*=\s*(["'])([^"']+)\1""", page)
-            if m:
-                pairs.append([m.group(2), None])
+    if not pairs:
+        for m in re.finditer(
+            r"""getElementsByName\(\s*(["'])([^"']+)\1\s*\)""",
+            page,
+        ):
+            tail = page[m.end():m.end() + 300]
+            val = re.search(r"""\.value\s*=\s*(\w+)""", tail)
+            if val:
+                pairs.append([m.group(2), val.group(1)])
+    # de-duplicate pair names while preserving order
+    seen = set()
+    uniq_pairs = []
+    for name, val_var in pairs:
+        if name in seen:
+            continue
+        seen.add(name)
+        uniq_pairs.append([name, val_var])
+    pairs = uniq_pairs
 
     hash_calls = []
     hash_var = None
-    for line in lines:
-        found = [
-            (mm.group(1), mm.group(2), int(mm.group(3)), int(mm.group(4)))
-            for mm in re.finditer(
-                r"\b(\w+)\s*\(\s*(\w+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", line
-            )
+    hm = re.search(
+        r"(?:(?:var\s+)?([A-Za-z_$][\w$]*)\s*=\s*)?"
+        r"([A-Za-z_$][\w$]*)\s*\(\s*([A-Za-z_$][\w$]*)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)"
+        r"\s*\+\s*\2\s*\(\s*\3\s*,\s*(\d+)\s*,\s*(\d+)\s*\)",
+        page,
+    )
+    if hm:
+        hash_var = hm.group(1)
+        fn, concat_var = hm.group(2), hm.group(3)
+        hash_calls = [
+            (fn, concat_var, int(hm.group(4)), int(hm.group(5))),
+            (fn, concat_var, int(hm.group(6)), int(hm.group(7))),
         ]
-        if len(found) >= 2 and "var " in line:
-            hash_calls = found
-            hm = re.search(r"\bvar\s+(\w+)\s*=", line)
-            if hm:
-                hash_var = hm.group(1)
-            break
+    else:
+        for line in lines:
+            found = [
+                (mm.group(1), mm.group(2), int(mm.group(3)), int(mm.group(4)))
+                for mm in re.finditer(
+                    r"\b(\w+)\s*\(\s*(\w+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", line
+                )
+            ]
+            if len(found) >= 2:
+                hash_calls = found
+                hm2 = re.search(r"\b(?:var\s+)?(\w+)\s*=", line)
+                if hm2:
+                    hash_var = hm2.group(1)
+                break
     if not hash_calls:
         return []
     concat_var = hash_calls[0][1]
 
-    concat_expr = None
-    for line in lines:
-        mm = re.search(
-            r"\bvar\s+" + re.escape(concat_var) + r"\s*=\s*(.+?)\s*;?\s*$", line
+    def statement_rhs(name: str) -> str | None:
+        boundary = re.compile(
+            r"(?:^|[;{}\n])\s*(?:\bvar\s+)?" + re.escape(name) + r"\s*="
         )
-        if mm and "+" in mm.group(1):
-            concat_expr = mm.group(1).rstrip(";").strip()
-            break
+        for match in boundary.finditer(page):
+            start = match.end()
+            j = start
+            quote = None
+            escaped = False
+            depth = 0
+            while j < len(page):
+                ch = page[j]
+                if quote:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == quote:
+                        quote = None
+                elif ch in "'\"`":
+                    quote = ch
+                elif ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif ch == ";" and depth == 0:
+                    break
+                j += 1
+            rhs = page[start:j].strip()
+            if "+" in rhs:
+                return rhs
+        return None
+
+    concat_expr = statement_rhs(concat_var)
     if not concat_expr:
         return []
 
     values: dict[str, str] = {}
 
     for m in re.finditer(
-        r"""\bvar\s+(\w+)\s*=\s*\w+\s*\[\s*["']JSON["']\s*\]\s*\[\s*["']stringify["']\s*\]\s*\(\s*\[""",
+        r"""(?:\bvar\s+)?(\w+)\s*=\s*\w+\s*\[\s*["']JSON["']\s*\]\s*\[\s*["']stringify["']\s*\]\s*\(\s*\[""",
         page,
     ):
         values[m.group(1)] = device

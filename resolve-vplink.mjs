@@ -57,12 +57,13 @@
 import vm from 'node:vm';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.4';
+const VERSION = '1.8.5';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -1730,13 +1731,27 @@ async function localSolverHealth(base, timeoutMs = 600) {
     if (!res.ok) return false;
     try {
       const data = await res.json();
-      return data.ok !== false;
+      return Boolean(
+        data &&
+          data.ok === true &&
+          data.ready === true &&
+          typeof data.solves === 'number',
+      );
     } catch {
-      return true;
+      return false;
     }
   } catch {
     return false;
   }
+}
+
+async function portFree(host, port) {
+  return await new Promise((resolve) => {
+    const server = net.createServer();
+    server.once('error', () => resolve(false));
+    server.once('listening', () => server.close(() => resolve(true)));
+    server.listen(port, host);
+  });
 }
 
 async function ensureLocalSolver(base) {
@@ -1749,22 +1764,35 @@ async function ensureLocalSolver(base) {
     return null;
   }
   if (!['127.0.0.1', 'localhost'].includes(url.hostname)) return null;
-  const port = url.port || '8787';
-  try {
-    const child = spawn(
-      process.env.PYTHON || 'python3',
-      [SOLVER_PATH, 'serve', '--port', port, '--host', url.hostname],
-      { detached: true, stdio: 'ignore' },
-    );
-    child.unref();
-  } catch (e) {
-    debug('local solver start failed:', e.message);
-    return null;
-  }
-  const deadline = Date.now() + 12000;
-  while (Date.now() < deadline) {
-    if (await localSolverHealth(base, 500)) return base;
-    await sleep(200);
+  const explicit = Boolean((process.env.TURNSTILE_SOLVER || '').trim());
+  const startPort = Number(url.port || '8787');
+  const ports = explicit
+    ? [startPort]
+    : Array.from({ length: 12 }, (_value, index) => startPort + index);
+  for (const port of ports) {
+    const candidate = `http://${url.hostname}:${port}`;
+    if (await localSolverHealth(candidate)) return candidate;
+    if (!(await portFree(url.hostname, port))) continue;
+    let child;
+    try {
+      child = spawn(
+        process.env.PYTHON || 'python3',
+        [SOLVER_PATH, 'serve', '--port', String(port), '--host', url.hostname],
+        { detached: true, stdio: 'ignore' },
+      );
+      child.unref();
+    } catch (e) {
+      debug('local solver start failed:', e.message);
+      if (explicit) return null;
+      continue;
+    }
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline) {
+      if (await localSolverHealth(candidate, 500)) return candidate;
+      if (child.exitCode !== null) break;
+      await sleep(200);
+    }
+    if (explicit) return null;
   }
   return null;
 }
@@ -2284,13 +2312,16 @@ async function resolveLinkforge(start, opts) {
 //
 // Both the landing /cl and step /c pages hash an iPhone's native functions, a
 // CSS layout, script line number and JSON device string in a per-load script.
-// The first step also needs Turnstile. Both resolvers use the iPhone UA, the
-// normal local solver, and a local hash of the script so no browser is needed
-// for the fingerprints themselves. The device timezone must match the proxy
-// exit country or the landing POST gets "Turn off your VPN".
+// Newer landing scripts add mediaDevices counts, speech voices and a WebGL
+// extension hash to the device JSON (12 strings), and the server rejects the
+// old iOS 18.0 Safari UA string. The first step also needs Turnstile. Both
+// resolvers use a current iPhone UA, the normal local solver, and a local hash
+// of the script so no browser is needed for the fingerprints themselves. The
+// device timezone must match the proxy exit country or the landing POST gets a
+// VPN verification page.
 const LEOURL_UA =
-  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) ' +
-  'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 ' +
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) ' +
+  'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 ' +
   'Mobile/15E148 Safari/604.1';
 const LEOURL_MAX_STEPS = 12;
 
@@ -2333,6 +2364,7 @@ function leourlPageError(page, where) {
   const low = text.toLowerCase();
   if (
     low.includes('turn off your vpn') ||
+    low.includes('turn off vpn') ||
     low.includes('vpn or proxy') ||
     low.includes('vpn detected')
   ) {
@@ -2613,8 +2645,14 @@ const LEOURL_DEVICE_PROFILES = [
   ['390x844', '3', '4', '5', 'UTC', '0', 'en-US', 'iPhone', 'Apple GPU'],
 ];
 
-function leourlDeviceString(profile = null) {
-  return JSON.stringify(profile || LEOURL_DEVICE_PROFILES[0]);
+function leourlDeviceString(profile = null, extended = false) {
+  const fields = [...(profile || LEOURL_DEVICE_PROFILES[0])];
+  if (extended && fields.length === 9) {
+    // Newer fingerprint scripts also hash mediaDevices counts, speech
+    // voices and the WebGL extension hash.
+    fields.push('0.0.0', '0', 'n');
+  }
+  return JSON.stringify(fields);
 }
 
 // Both the landing (/cl/<code>) and step (/c/<sid>) scripts decode a per-load
@@ -2624,13 +2662,28 @@ function leourlDeviceString(profile = null) {
 function leourlFingerprintFields(script, device = null) {
   const page = decodeLeourlScript(script);
   const lines = page.split('\n');
-  const dev = device || leourlDeviceString();
+  const extended = page.includes('enumerateDevices') && page.includes('speechSynthesis');
+  let dev;
+  if (device === null || device === undefined) {
+    dev = leourlDeviceString(null, extended);
+  } else {
+    dev = device;
+    if (extended) {
+      try {
+        const fields = JSON.parse(device);
+        if (Array.isArray(fields) && fields.length === 9) {
+          fields.push('0.0.0', '0', 'n');
+          dev = JSON.stringify(fields);
+        }
+      } catch {}
+    }
+  }
 
   const pairs = [];
-  for (const m of page.matchAll(
-    /\.name\s*=\s*(["'])([^"']+)\1\s*;\s*[A-Za-z_$][\w$]*\s*\.value\s*=\s*(\w+)/g,
-  )) {
-    pairs.push([m[2], m[3]]);
+  for (const m of page.matchAll(/\.name\s*=\s*(["'])([^"']+)\1/g)) {
+    const tail = page.slice(m.index + m[0].length, m.index + m[0].length + 300);
+    const val = tail.match(/\.value\s*=\s*(\w+)/);
+    pairs.push([m[2], val ? val[1] : null]);
   }
   if (!pairs.length) {
     for (const m of page.matchAll(
@@ -2640,45 +2693,96 @@ function leourlFingerprintFields(script, device = null) {
       const val = tail.match(/\.value\s*=\s*(\w+)/);
       if (val) pairs.push([m[2], val[1]]);
     }
-    if (!pairs.length) {
-      const m = page.match(/\.name\s*=\s*(["'])([^"']+)\1/);
-      if (m) pairs.push([m[2], null]);
+  }
+  if (!pairs.length) {
+    for (const m of page.matchAll(/getElementsByName\(\s*(["'])([^"']+)\1\s*\)/g)) {
+      const tail = page.slice(m.index + m[0].length, m.index + m[0].length + 300);
+      const val = tail.match(/\.value\s*=\s*(\w+)/);
+      if (val) pairs.push([m[2], val[1]]);
     }
   }
+  // de-duplicate pair names while preserving order
+  const seen = new Set();
+  const uniqPairs = [];
+  for (const pair of pairs) {
+    if (seen.has(pair[0])) continue;
+    seen.add(pair[0]);
+    uniqPairs.push(pair);
+  }
+  pairs.splice(0, pairs.length, ...uniqPairs);
 
   let hashCalls = [];
   let hashVar = null;
-  for (const line of lines) {
-    const found = [
-      ...line.matchAll(/\b(\w+)\s*\(\s*(\w+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/g),
-    ].map((m) => [m[1], m[2], Number(m[3]), Number(m[4])]);
-    if (found.length >= 2 && line.includes('var ')) {
-      hashCalls = found;
-      const hm = line.match(/\bvar\s+(\w+)\s*=/);
-      if (hm) hashVar = hm[1];
-      break;
+  const hm = page.match(
+    /(?:(?:var\s+)?([A-Za-z_$][\w$]*)\s*=\s*)?([A-Za-z_$][\w$]*)\s*\(\s*([A-Za-z_$][\w$]*)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)\s*\+\s*\2\s*\(\s*\3\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/,
+  );
+  if (hm) {
+    hashVar = hm[1] || null;
+    const fn = hm[2];
+    const concatVarName = hm[3];
+    hashCalls = [
+      [fn, concatVarName, Number(hm[4]), Number(hm[5])],
+      [fn, concatVarName, Number(hm[6]), Number(hm[7])],
+    ];
+  } else {
+    for (const line of lines) {
+      const found = [
+        ...line.matchAll(/\b(\w+)\s*\(\s*(\w+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/g),
+      ].map((m) => [m[1], m[2], Number(m[3]), Number(m[4])]);
+      if (found.length >= 2) {
+        hashCalls = found;
+        const hm2 = line.match(/\b(?:var\s+)?(\w+)\s*=/);
+        if (hm2) hashVar = hm2[1];
+        break;
+      }
     }
   }
   if (!hashCalls.length) return [];
   const concatVar = hashCalls[0][1];
 
-  let concatExpr = null;
-  for (const line of lines) {
-    const re = new RegExp(
-      '\\bvar\\s+' + concatVar.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*=\\s*(.+?)\\s*;?\\s*$',
+  const statementRhs = (name) => {
+    const boundary = new RegExp(
+      '(?:^|[;{}\\n])\\s*(?:\\bvar\\s+)?' +
+        name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') +
+        '\\s*=',
+      'g',
     );
-    const found = line.match(re);
-    if (found && found[1].includes('+')) {
-      concatExpr = found[1].replace(/;\s*$/, '').trim();
-      break;
+    for (const match of page.matchAll(boundary)) {
+      let j = match.index + match[0].length;
+      const start = j;
+      let quote = null;
+      let escaped = false;
+      let depth = 0;
+      while (j < page.length) {
+        const ch = page[j];
+        if (quote) {
+          if (escaped) escaped = false;
+          else if (ch === '\\') escaped = true;
+          else if (ch === quote) quote = null;
+        } else if (ch === "'" || ch === '"' || ch === '`') {
+          quote = ch;
+        } else if ('([{'.includes(ch)) {
+          depth++;
+        } else if (')]}'.includes(ch)) {
+          if (depth === 0) break;
+          depth--;
+        } else if (ch === ';' && depth === 0) {
+          break;
+        }
+        j++;
+      }
+      const rhs = page.slice(start, j).trim();
+      if (rhs.includes('+')) return rhs;
     }
-  }
+    return null;
+  };
+  const concatExpr = statementRhs(concatVar);
   if (!concatExpr) return [];
 
   const values = {};
 
   const deviceVar = page.match(
-    /\bvar\s+(\w+)\s*=\s*\w+\s*\[\s*["']JSON["']\s*\]\s*\[\s*["']stringify["']\s*\]\s*\(\s*\[/,
+    /(?:\bvar\s+)?(\w+)\s*=\s*\w+\s*\[\s*["']JSON["']\s*\]\s*\[\s*["']stringify["']\s*\]\s*\(\s*\[/,
   );
   if (deviceVar) values[deviceVar[1]] = dev;
 

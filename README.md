@@ -85,24 +85,28 @@ POST /s/<sid>                    302 /<code>/ready?u=...&s=...
 GET  /<code>/ready?u=...&s=...   200 page whose #get-link href is the destination
 ```
 
-Every request uses an iPhone Safari UA. Both the landing `/cl/<code>` and the
-step `/c/<sid>` scripts change on every load and hash the source of a native
-function, a deliberate null-dereference error message,
+Every request uses a current iPhone Safari UA (iOS 18.6; leourl rejects the
+older iOS 18.0 Safari UA on the landing POST). Both the landing `/cl/<code>`
+and the step `/c/<sid>` scripts change on every load and hash the source of a
+native function, a deliberate null-dereference error message,
 `CSS.supports('-webkit-touch-callout','none')`, a two-child flexbox layout, the
 script's own line number, iPhone flags (`maxTouchPoints`, `userAgentData`,
-`webdriver`) and a JSON device profile (screen, pixel ratio, cores, touch
-points, timezone, languages, platform, WebGL renderer). Each script appends
-two hidden inputs to the form: the hash and the device JSON it was computed
-over. The resolvers decode the per-load string table and recompute both fields
-locally, so no WebKit process is needed. The first step's Turnstile is solved
-by the same local warm-browser solver (or the resolvr API fallback) used for
-LinkForge.
+`webdriver`) and a JSON device profile. Newer landing scripts add
+`mediaDevices.enumerateDevices()` counts, the `speechSynthesis` voice count and
+a WebGL extension-list hash, making the device JSON 12 strings. The scripts can
+be obfuscated with pipes, commas or semicolons between fields. Each script
+appends two hidden inputs to the form: the hash and the device JSON it was
+computed over. The resolvers decode the per-load string table and recompute
+both fields locally, so no WebKit process is needed. The first step's Turnstile
+is solved by the same local warm-browser solver (or the resolvr API fallback)
+used for LinkForge.
 
 `leourl` compares the submitted device timezone with the proxy exit IP and
-rejects mismatches with `Turn off your VPN or proxy`. The default device
-profile uses `Asia/Manila` (the built-in edge proxy exits in the Philippines);
-if a VPN/proxy block is seen, the resolver tries `America/Los_Angeles`,
-`America/New_York` and `UTC` profiles in turn.
+rejects mismatches with its landing verification page (`We couldn't verify your
+visit` / `Turn off VPN. Try again`, previously `Turn off your VPN or proxy`).
+The default device profile uses `Asia/Manila` (the built-in edge proxy exits in
+the Philippines); if a VPN/proxy block is seen, the resolver tries
+`America/Los_Angeles`, `America/New_York` and `UTC` profiles in turn.
 
 The page's countdowns are real and enforced server-side — posting early is
 bounced with `?e=wait` — so a successful unlock takes roughly 50–90 seconds.
@@ -230,11 +234,14 @@ Chromium binary (set `CHROME=/path/to/chrome`, or one from
 `DISPLAY` is unset). `xdotool` is optional and only used for the click fallback
 if the widget does not auto-pass. The resolvr API path needs none of these.
 
-The resolver starts the solver daemon on demand and reuses it across runs. After
-15 idle minutes the daemon closes its browser and its listener, so the port is
-free and the next run starts a fresh daemon; `/health` reports `ok:false` while
-it retires, so a half-dead daemon is never treated as usable. Run it yourself
-for lower first-call latency:
+The resolver starts the solver daemon on demand and reuses it across runs. If
+the default `127.0.0.1:8787` port is occupied by another service, both
+resolvers probe consecutive local ports until they find a healthy daemon or a
+free port, so no manual environment setup is required. After 15 idle minutes
+the daemon closes its browser and its listener, so the port is free and the
+next run starts a fresh daemon; `/health` reports `ok:false` while it retires,
+so a half-dead daemon is never treated as usable. Run it yourself for lower
+first-call latency:
 
 ```bash
 python3 turnstile_solver.py serve            # 127.0.0.1:8787, retires after 15 idle min

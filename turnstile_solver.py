@@ -36,6 +36,7 @@ import json
 import os
 import queue
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -526,14 +527,30 @@ def _health(base: str, timeout: float = 0.6) -> bool:
             try:
                 data = json.loads(resp.read() or b"{}")
             except Exception:
-                return True
-            return bool(data.get("ok", True))
+                return False
+            return (
+                isinstance(data, dict)
+                and data.get("ok") is True
+                and data.get("ready") is True
+                and isinstance(data.get("solves"), (int, float))
+            )
     except Exception:
         return False
 
 
+def _port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
 def ensure_running(base: str | None = None, wait: float = 12.0) -> str | None:
     """Return a healthy solver base URL, starting the daemon if needed."""
+    explicit = base is not None or bool(os.environ.get("TURNSTILE_SOLVER", "").strip())
     base = base or solver_url()
     if not base:
         return None
@@ -542,25 +559,39 @@ def ensure_running(base: str | None = None, wait: float = 12.0) -> str | None:
     parsed = urllib.parse.urlparse(base)
     if parsed.hostname not in (None, "127.0.0.1", "localhost"):
         return None
-    port = parsed.port or DEFAULT_PORT
+    host = parsed.hostname or DEFAULT_HOST
+    start_port = parsed.port or DEFAULT_PORT
+    ports = [start_port] if explicit else list(range(start_port, start_port + 12))
     os.makedirs(BASE_DIR, exist_ok=True)
-    log = open(LOG_PATH, "ab")
-    try:
-        subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "serve",
-             "--port", str(port), "--host", parsed.hostname or DEFAULT_HOST],
-            stdout=log, stderr=log, stdin=subprocess.DEVNULL,
-            start_new_session=True, close_fds=True,
-        )
-    except Exception:
-        return None
-    finally:
-        log.close()
-    deadline = time.time() + wait
-    while time.time() < deadline:
-        if _health(base, timeout=0.5):
-            return base
-        time.sleep(0.2)
+    for port in ports:
+        candidate = f"http://{host}:{port}"
+        if _health(candidate):
+            return candidate
+        if not _port_free(port):
+            continue
+        log = open(LOG_PATH, "ab")
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "serve",
+                 "--port", str(port), "--host", host],
+                stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+                start_new_session=True, close_fds=True,
+            )
+        except Exception:
+            if explicit:
+                return None
+            continue
+        finally:
+            log.close()
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            if _health(candidate, timeout=0.5):
+                return candidate
+            if proc.poll() is not None:
+                break
+            time.sleep(0.2)
+        if explicit:
+            return None
     return None
 
 
