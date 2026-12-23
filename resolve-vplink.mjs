@@ -48,6 +48,10 @@
 // returned safelink alias's firstp payload to /verify/<token>, wait the gate
 // countdown, and POST the nonce to /gate/done for the final Telegram deep link.
 //
+// alpha-links.in/<code> links clear an odiadance Cloudflare challenge via the
+// local solver, walk the 3-step ARM journey, then submit the final Alpha Links
+// /links/go multipart form (rotating edges on google_required) for the target.
+//
 // Usage:
 //   node resolve-vplink.mjs https://vplink.in/HceiF
 //   node resolve-vplink.mjs https://vplink.in/HceiF --json
@@ -74,7 +78,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.8';
+const VERSION = '1.8.9';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -1234,6 +1238,497 @@ async function resolveGateSite(start, opts) {
     };
   }
   return { failed: true, error: 'gate-site hop loop limit', trace };
+}
+
+// ---------------------------------------------------------------------------
+// alpha-links.in short links (Cloudflare -> ARM journey -> Alpha Links)
+// ---------------------------------------------------------------------------
+
+const ALPHA_LINKS_RE = /^https?:\/\/(?:[^/]+\.)?alpha-links\.in\/([^/?#]+)\/?(?:[?#].*)?$/i;
+
+function isAlphaLinksUrl(url) {
+  return ALPHA_LINKS_RE.test(url || '');
+}
+
+function alphaHeaders(ua, referer = '', accept = null, extra = null) {
+  const headers = {
+    'User-Agent': ua,
+    Accept:
+      accept ||
+      'text/html,application/xhtml+xml,application/xml;q=0.9,' +
+        'image/avif,image/webp,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+  };
+  if (referer) headers.Referer = referer;
+  if (extra) Object.assign(headers, extra);
+  return headers;
+}
+
+async function alphaRequest(url, opts, request = {}) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const headers = alphaHeaders(
+        request.ua || UA,
+        request.referer || '',
+        request.accept || null,
+        request.extraHeaders || null,
+      );
+      if (jar.size) headers.Cookie = cookieHeader();
+      const res = await proxyFetch(
+        url,
+        {
+          method: request.method || 'GET',
+          headers,
+          ...(request.body !== undefined && request.body !== null
+            ? { body: request.body }
+            : {}),
+        },
+        opts,
+      );
+      saveSetCookie(res.headers);
+      const text = await res.text();
+      return { status: res.status, headers: res.headers, text };
+    } catch (e) {
+      lastErr = e;
+      await sleep(800 * (attempt + 1));
+    }
+  }
+  throw lastErr || new Error('alpha-links request failed');
+}
+
+function alphaJsRedirect(html, curUrl) {
+  const text = html || '';
+  let host = '';
+  try {
+    host = new URL(curUrl).hostname.toLowerCase();
+  } catch {}
+  if (
+    !host.includes('google.') &&
+    !text.includes('google.navigateTo') &&
+    !text.includes('redirectUrl=')
+  ) {
+    return null;
+  }
+  const m =
+    /redirectUrl='([^']+)'/.exec(text) ||
+    /redirectUrl="([^"]+)"/.exec(text) ||
+    /http-equiv=["']refresh["'][^>]*content=["'][^"']*url=([^"'\s>]+)/i.exec(text) ||
+    /content=["'][^"']*url=([^"'\s>]+)["'][^>]*http-equiv=["']refresh["']/i.exec(text);
+  if (!m) return null;
+  const target = decodeBasicEntities(m[1]).replace(/&amp;/gi, '&');
+  return new URL(target, curUrl).href;
+}
+
+async function alphaFollow(url, referer, ua, opts) {
+  let cur = url;
+  let ref = referer;
+  let resp = null;
+  for (let i = 0; i < 10; i += 1) {
+    resp = await alphaRequest(cur, opts, { ua, referer: ref });
+    const loc = resp.headers.get('location');
+    if (resp.status >= 300 && resp.status < 400 && loc) {
+      ref = cur;
+      cur = new URL(loc, cur).href;
+      continue;
+    }
+    if (resp.status === 200) {
+      const red = alphaJsRedirect(resp.text, cur);
+      if (red) {
+        ref = cur;
+        cur = red;
+        continue;
+      }
+    }
+    return { resp, url: cur };
+  }
+  return { resp, url: cur };
+}
+
+function alphaDecodeToken(value) {
+  try {
+    let part = String(value || '')
+      .split('.')[0]
+      .replace(/-/g, '+')
+      .replace(/_/g, '/');
+    part += '='.repeat((4 - (part.length % 4)) % 4);
+    const data = JSON.parse(Buffer.from(part, 'base64').toString('utf8'));
+    return data && typeof data === 'object' ? data : {};
+  } catch {
+    return {};
+  }
+}
+
+function alphaArmForm(html) {
+  for (const m of (html || '').matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi)) {
+    const attrs = m[1];
+    const body = m[2];
+    if (!body.includes('arm_step_') && !body.includes('data-arm-wait')) continue;
+    const actionM = /action=["']([^"']+)["']/i.exec(attrs);
+    if (!actionM) continue;
+    let field = null;
+    let value = null;
+    const inp = /<input\b[^>]*name=["'](arm_step_[^"']+)["'][^>]*value=["']([^"']+)["']/i.exec(body);
+    if (inp) {
+      field = inp[1];
+      value = inp[2];
+    } else {
+      const inp2 = /<input\b[^>]*value=["']([^"']+)["'][^>]*name=["'](arm_step_[^"']+)["']/i.exec(body);
+      if (!inp2) continue;
+      field = inp2[2];
+      value = inp2[1];
+    }
+    const btn =
+      /<button\b[^>]*data-arm-wait[^>]*>/i.exec(body) ||
+      /<button\b[^>]*>/i.exec(body);
+    const battrs = btn ? btn[0] : '';
+    const attr = (name) => {
+      const am = new RegExp(
+        name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '=["\']([^"\']*)["\']',
+        'i',
+      ).exec(battrs);
+      return am ? am[1] : null;
+    };
+    const tokenValue = value.includes('&') ? decodeBasicEntities(value) : value;
+    return {
+      action: decodeBasicEntities(actionM[1]),
+      field,
+      value: tokenValue,
+      wait: attr('data-arm-wait'),
+      waitRunning: attr('data-arm-wait-running'),
+      newtabRequired: attr('data-arm-newtab-required'),
+      startToken: attr('data-arm-start-token'),
+      token: alphaDecodeToken(tokenValue),
+    };
+  }
+  return null;
+}
+
+function alphaStartUrl(articleUrl, startToken) {
+  const u = new URL(articleUrl);
+  u.searchParams.delete('arm_newtab');
+  u.searchParams.delete('arm_nt');
+  u.searchParams.delete('arm_newtab_reset');
+  u.searchParams.set('arm_newtab', '1');
+  u.searchParams.set('arm_nt', startToken);
+  return u.href;
+}
+
+function alphaAi3Form(html, pageUrl) {
+  for (const m of (html || '').matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi)) {
+    const attrs = m[1];
+    const body = m[2];
+    if (
+      !/id=["']go-link["']/i.test(attrs) &&
+      !/action=["'][^"']*\/links\/go["']/i.test(attrs)
+    ) {
+      continue;
+    }
+    const actionM = /action=["']([^"']+)["']/i.exec(attrs);
+    const action = decodeBasicEntities(actionM ? actionM[1] : '/links/go');
+    const fields = {};
+    for (const im of body.matchAll(/<input\b([^>]*)>/gi)) {
+      const tag = im[1];
+      const nm = /name=["']([^"']+)["']/i.exec(tag);
+      if (!nm) continue;
+      const vm = /value=["']([^"']*)["']/i.exec(tag);
+      fields[nm[1]] = decodeBasicEntities(vm ? vm[1] : '');
+    }
+    if (!fields._csrfToken && !fields.ad_form_data) continue;
+    const timerM = /TIMER_SECONDS\s*=\s*(\d+)/.exec(html || '');
+    return {
+      action: /^https?:\/\//i.test(action) ? action : new URL(action, pageUrl).href,
+      fields,
+      csrf: fields._csrfToken || '',
+      timer: timerM ? Number(timerM[1]) : 5,
+    };
+  }
+  return null;
+}
+
+function alphaFinalError(final) {
+  if (!/^https?:\/\//i.test(final || '')) {
+    return 'verification returned no destination';
+  }
+  if (/^https?:\/\/files\.catbox\.moe\//i.test(final) || AD_INVITE_RE.test(final)) {
+    return `verification refused an ad/placeholder destination: ${final}`;
+  }
+  let host = '';
+  try {
+    host = new URL(final).hostname.toLowerCase();
+  } catch {}
+  if (
+    isAlphaLinksUrl(final) ||
+    isSafelinkAliasHost(host) ||
+    host === FREESHARE_HOST ||
+    host === 'vplink.in' ||
+    host.endsWith('.vplink.in') ||
+    host === 'remso.xyz' ||
+    host.endsWith('.remso.xyz') ||
+    host === LINKFORGE_HOST ||
+    parseGateSiteTarget(final)
+  ) {
+    return `verification returned an intermediate page: ${final}`;
+  }
+  return null;
+}
+
+async function resolveAlphaLinks(start, opts) {
+  if (!isAlphaLinksUrl(start)) return null;
+  jar.clear();
+  const trace = [{ hop: 1, url: start }];
+  const fail = (message) => ({
+    ok: false,
+    url: null,
+    steps: trace.length,
+    trace,
+    error: message,
+  });
+
+  const clearance = await localClearance(start, opts);
+  if (!clearance) {
+    return fail(
+      'alpha-links Cloudflare challenge could not be cleared (local solver unavailable)',
+    );
+  }
+  const ua = clearance.user_agent || UA;
+  const cookies = clearance.cookies || [];
+  const cf = cookies.find(
+    (c) => c && c.name === 'cf_clearance' && String(c.domain || '').includes('odiadance'),
+  );
+  if (!cf) {
+    return fail('alpha-links Cloudflare clearance returned no cf_clearance cookie');
+  }
+  jar.set('cf_clearance', String(cf.value || ''));
+  const chainOpts = { ...opts, proxy: '' };
+
+  let follow;
+  try {
+    follow = await alphaFollow(start, '', ua, chainOpts);
+  } catch (e) {
+    return fail(`alpha-links request failed: ${e.message}`);
+  }
+  let resp = follow.resp;
+  let curUrl = follow.url;
+  if (!resp || resp.status !== 200) {
+    return fail(
+      `alpha-links landing failed at ${curUrl}: HTTP ${resp ? resp.status : 0}`,
+    );
+  }
+  gateSiteAddTrace(trace, curUrl);
+
+  let finalAlphaUrl = null;
+  let finalReferer = null;
+  for (let stage = 1; stage <= 6; stage += 1) {
+    let form = alphaArmForm(resp.text || '');
+    if (!form) {
+      return fail(`alpha-links: no ARM step form at ${curUrl}`);
+    }
+    if (
+      form.waitRunning !== '1' &&
+      form.newtabRequired === '1' &&
+      form.startToken
+    ) {
+      const startUrl = alphaStartUrl(curUrl, form.startToken);
+      try {
+        follow = await alphaFollow(startUrl, curUrl, ua, chainOpts);
+      } catch (e) {
+        return fail(`alpha-links start timer failed: ${e.message}`);
+      }
+      resp = follow.resp;
+      curUrl = follow.url;
+      if (!resp || resp.status !== 200) {
+        return fail(
+          `alpha-links start timer failed at ${curUrl}: HTTP ${resp ? resp.status : 0}`,
+        );
+      }
+      const updated = alphaArmForm(resp.text || '');
+      if (updated) form = updated;
+    }
+    const tok = form.token || {};
+    let waitMs = 0;
+    const now = Date.now() / 1000;
+    const nb = Number(tok.not_before || 0);
+    if (Number.isFinite(nb) && nb > now && nb - now < 120) {
+      waitMs = (nb - now + 0.8) * 1000;
+    } else if (form.waitRunning === '1') {
+      const remaining = Number(form.wait || 0);
+      if (Number.isFinite(remaining) && remaining > 0) {
+        waitMs = (remaining + 0.8) * 1000;
+      }
+    }
+    if (opts.autoWait !== false && waitMs > 0) {
+      debug(
+        'alpha-links: waiting',
+        (waitMs / 1000).toFixed(1),
+        's for step',
+        tok.stage ?? stage,
+      );
+      await sleep(waitMs);
+    }
+    const actionUrl = new URL(form.action, curUrl).href;
+    const origin = `${new URL(curUrl).protocol}//${new URL(curUrl).host}`;
+    let presp;
+    try {
+      presp = await alphaRequest(actionUrl, chainOpts, {
+        ua,
+        method: 'POST',
+        referer: curUrl,
+        extraHeaders: {
+          Origin: origin,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({ [form.field]: form.value }).toString(),
+      });
+    } catch (e) {
+      return fail(`alpha-links step post failed: ${e.message}`);
+    }
+    const loc = presp.headers.get('location');
+    if (!(presp.status >= 300 && presp.status < 400 && loc)) {
+      return fail(`alpha-links step rejected at ${curUrl}: HTTP ${presp.status}`);
+    }
+    let nextUrl = new URL(loc, actionUrl).href;
+    let nextHost = '';
+    try {
+      nextHost = new URL(nextUrl).hostname.toLowerCase();
+    } catch {}
+    if (nextHost === 'alpha-links.in' || nextHost.endsWith('.alpha-links.in')) {
+      finalAlphaUrl = nextUrl;
+      finalReferer = curUrl;
+      break;
+    }
+    try {
+      follow = await alphaFollow(nextUrl, curUrl, ua, chainOpts);
+    } catch (e) {
+      return fail(`alpha-links step redirect failed: ${e.message}`);
+    }
+    resp = follow.resp;
+    curUrl = follow.url;
+    if (!resp || resp.status !== 200) {
+      return fail(
+        `alpha-links step redirect failed at ${curUrl}: HTTP ${resp ? resp.status : 0}`,
+      );
+    }
+    gateSiteAddTrace(trace, curUrl);
+  }
+  if (!finalAlphaUrl) {
+    return fail('alpha-links journey did not return the final shortlink');
+  }
+  gateSiteAddTrace(trace, finalAlphaUrl);
+
+  const snapshot = new Map();
+  for (const [key, value] of jar.entries()) {
+    if (
+      key === 'cf_clearance' ||
+      key === 'aibaba' ||
+      key.startsWith('arm_') ||
+      key.startsWith('bs_start_')
+    ) {
+      snapshot.set(key, value);
+    }
+  }
+
+  const variants = orderedProxyVariants(opts, linkforgeProxyVariants(opts));
+  let lastReject = 'no destination returned';
+  for (const variant of variants) {
+    jar.clear();
+    for (const [key, value] of snapshot.entries()) jar.set(key, value);
+    jar.set('ab', '2');
+    let pageResp;
+    try {
+      pageResp = await alphaRequest(finalAlphaUrl, variant, {
+        ua,
+        referer: finalReferer,
+      });
+    } catch (e) {
+      debug('alpha-links final page failed on', variant.proxy || 'direct', e.message);
+      continue;
+    }
+    if (pageResp.status !== 200) {
+      debug(
+        'alpha-links final page status',
+        pageResp.status,
+        'on',
+        variant.proxy || 'direct',
+      );
+      continue;
+    }
+    const go = alphaAi3Form(pageResp.text || '', finalAlphaUrl);
+    if (!go) {
+      debug('alpha-links final page had no go-link form');
+      lastReject = 'final page had no go-link form';
+      continue;
+    }
+    if (opts.autoWait !== false && go.timer > 0) {
+      await sleep((go.timer + 0.7) * 1000);
+    }
+    const parsedFinal = new URL(finalAlphaUrl);
+    const origin = `${parsedFinal.protocol}//${parsedFinal.host}`;
+    const boundary =
+      '----WebKitFormBoundary' +
+      Math.random().toString(16).slice(2) +
+      Math.random().toString(16).slice(2);
+    let body = '';
+    for (const [key, value] of Object.entries(go.fields)) {
+      body +=
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="${key}"\r\n\r\n` +
+        `${value}\r\n`;
+    }
+    body += `--${boundary}--\r\n`;
+    let gr;
+    try {
+      gr = await alphaRequest(go.action, variant, {
+        ua,
+        method: 'POST',
+        referer: finalAlphaUrl,
+        accept: 'application/json',
+        extraHeaders: {
+          'X-Requested-With': 'XMLHttpRequest',
+          'X-CSRF-Token': go.csrf,
+          Origin: origin,
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        },
+        body,
+      });
+    } catch (e) {
+      debug('alpha-links final post failed on', variant.proxy || 'direct', e.message);
+      lastReject = e.message;
+      continue;
+    }
+    let data;
+    try {
+      data = JSON.parse(gr.text || '');
+    } catch {
+      debug('alpha-links final returned non-JSON:', gr.status);
+      lastReject = `HTTP ${gr.status}`;
+      continue;
+    }
+    if (data && data.status === 'success' && typeof data.url === 'string' && data.url) {
+      const final = data.url.trim();
+      const err = alphaFinalError(final);
+      if (err) {
+        debug('alpha-links refused destination:', final.slice(0, 100));
+        return fail(`alpha-links ${err}`);
+      }
+      gateSiteAddTrace(trace, final);
+      debug('alpha-links ->', final);
+      return {
+        ok: true,
+        url: final,
+        via: 'alpha-links',
+        steps: trace.length,
+        trace,
+      };
+    }
+    const msg =
+      (data && (data.message || data.status)) || `HTTP ${gr.status}`;
+    const reason = data ? data.reason : undefined;
+    lastReject =
+      String(msg) + (reason !== undefined && reason !== null ? ` (reason ${reason})` : '');
+    debug('alpha-links final rejected on', variant.proxy || 'direct', lastReject);
+  }
+  return fail(`alpha-links verification rejected the visit: ${lastReject}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -2497,6 +2992,7 @@ async function localSolverHealth(base, timeoutMs = 600) {
         data &&
           data.ok === true &&
           data.ready === true &&
+          data.clearance === true &&
           typeof data.solves === 'number',
       );
     } catch {
@@ -2578,6 +3074,39 @@ async function localSolve(url, sitekey, action, opts) {
     return null;
   } catch (e) {
     debug('local solver failed:', e.message);
+    return null;
+  }
+}
+
+async function localClearance(url, opts) {
+  if (opts.localSolver === false) {
+    debug('alpha-links: local solver disabled');
+    return null;
+  }
+  const base = await ensureLocalSolver(localSolverUrl());
+  if (!base) {
+    debug('local solver unavailable');
+    return null;
+  }
+  try {
+    const res = await fetch(`${base}/clearance`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url,
+        timeout: Math.max(45, Number(opts.timeoutMs || 20000) / 1000),
+      }),
+      signal: AbortSignal.timeout(100000),
+    });
+    const data = await res.json();
+    if (data && data.ok) {
+      debug('cloudflare clearance: local solver');
+      return data;
+    }
+    debug('local solver returned no clearance:', data && data.error);
+    return null;
+  } catch (e) {
+    debug('local clearance failed:', e.message);
     return null;
   }
 }
@@ -4319,6 +4848,9 @@ async function resolveLinksflys(start, opts) {
 async function resolveVplinkImpl(inputUrl, options = {}) {
   const opts = { ...DEFAULTS, ...options };
   const start = inputUrl.startsWith('http') ? inputUrl : `https://${inputUrl}`;
+
+  const alpha = await resolveAlphaLinks(start, opts);
+  if (alpha) return alpha;
 
   const gateSite = await resolveGateSite(start, opts);
   if (gateSite) {

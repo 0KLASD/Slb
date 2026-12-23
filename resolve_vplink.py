@@ -35,7 +35,9 @@ then calls /g/, so a dead id is reported as "share link expired" instead of
 handing back a bot link that cannot work. gate-site-*.vercel.app/access/<token>
 links call the gate API hop, decode the arolinks firstp to /verify/<token>,
 wait the gate countdown, and POST the nonce to /gate/done to obtain the final
-Telegram destination.
+Telegram destination. alpha-links.in/<code> links clear the odiadance
+Cloudflare challenge via the local solver, walk the 3-step ARM journey, then
+submit the final Alpha Links /links/go multipart form to get the Telegram link.
 
 LinkForge links (https://url.shortners.workers.dev/<code>) hide the target
 behind a Cloudflare Turnstile. The default path solves that widget through the
@@ -89,14 +91,14 @@ import sys
 import tempfile
 import time
 from html import unescape as html_unescape
-from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 try:
     import requests
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.8"
+VERSION = "1.8.9"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -990,6 +992,384 @@ def _try_gate_site(start: str, opts: dict):
             "trace": trace,
         }
     return {"failed": True, "error": "gate-site hop loop limit", "trace": trace}
+
+
+# ---------------------------------------------------------------------------
+# alpha-links.in short links (Cloudflare -> ARM journey -> Alpha Links)
+# ---------------------------------------------------------------------------
+
+ALPHA_LINKS_RE = re.compile(
+    r"^https?://(?:[^/]+\.)?alpha-links\.in/([^/?#]+)/?(?:[?#].*)?$", re.I
+)
+
+
+def _is_alpha_links_url(url: str) -> bool:
+    return bool(ALPHA_LINKS_RE.match(url or ""))
+
+
+def _alpha_headers(
+    ua: str, referer: str = "", accept: str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    extra: dict | None = None,
+):
+    headers = {
+        "User-Agent": ua,
+        "Accept": accept,
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if referer:
+        headers["Referer"] = referer
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def _alpha_http(session, method: str, url: str, headers: dict, data=None, files=None, proxies=None, opts=None):
+    timeout = _timeout(opts or DEFAULTS)[1]
+    last_err = None
+    for attempt in range(3):
+        try:
+            return session.request(
+                method, url, headers=headers, data=data, files=files,
+                proxies=proxies, timeout=timeout, allow_redirects=False,
+            )
+        except requests.RequestException as e:
+            last_err = e
+            time.sleep(0.8 * (attempt + 1))
+    raise last_err or RuntimeError("alpha-links request failed")
+
+
+def _alpha_js_redirect(html: str, cur_url: str) -> str | None:
+    text = html or ""
+    host = (urlparse(cur_url).hostname or "").lower()
+    if "google." not in host and "google.navigateTo" not in text and "redirectUrl=" not in text:
+        return None
+    m = re.search(r"redirectUrl='([^']+)'", text) or re.search(r'redirectUrl="([^"]+)"', text)
+    if not m:
+        m = re.search(
+            r"""http-equiv=["']refresh["'][^>]*content=["'][^"']*url=([^"'\s>]+)""",
+            text, re.I,
+        ) or re.search(
+            r"""content=["'][^"']*url=([^"'\s>]+)["'][^>]*http-equiv=["']refresh["']""",
+            text, re.I,
+        )
+    if not m:
+        return None
+    return urljoin(cur_url, html_unescape(m.group(1).replace("&amp;", "&")))
+
+
+def _alpha_follow(session, url: str, referer: str, ua: str, opts: dict):
+    cur, ref, resp = url, referer, None
+    for _ in range(10):
+        resp = _alpha_http(session, "GET", cur, _alpha_headers(ua, ref), opts=opts)
+        loc = resp.headers.get("Location")
+        if resp.status_code in (301, 302, 303, 307, 308) and loc:
+            ref, cur = cur, urljoin(cur, loc)
+            continue
+        if resp.status_code == 200:
+            red = _alpha_js_redirect(resp.text or "", cur)
+            if red:
+                ref, cur = cur, red
+                continue
+        return resp, cur
+    return resp, cur
+
+
+def _alpha_decode_token(value: str) -> dict:
+    try:
+        part = value.split(".", 1)[0].replace("-", "+").replace("_", "/")
+        part += "=" * (-len(part) % 4)
+        data = json.loads(base64.b64decode(part).decode("utf-8", "ignore"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _alpha_arm_form(html: str) -> dict | None:
+    for m in re.finditer(r"<form\b([^>]*)>([\s\S]*?)</form>", html or "", re.I):
+        attrs, body = m.group(1), m.group(2)
+        if "arm_step_" not in body and "data-arm-wait" not in body:
+            continue
+        action_m = re.search(r"""action=["']([^"']+)["']""", attrs, re.I)
+        if not action_m:
+            continue
+        inp = re.search(
+            r"""<input\b[^>]*name=["'](arm_step_[^"']+)["'][^>]*value=["']([^"']+)["']""",
+            body, re.I,
+        )
+        if inp:
+            field, value = inp.group(1), inp.group(2)
+        else:
+            inp2 = re.search(
+                r"""<input\b[^>]*value=["']([^"']+)["'][^>]*name=["'](arm_step_[^"']+)["']""",
+                body, re.I,
+            )
+            if not inp2:
+                continue
+            field, value = inp2.group(2), inp2.group(1)
+        btn = re.search(r"<button\b[^>]*data-arm-wait[^>]*>", body, re.I) or re.search(r"<button\b[^>]*>", body, re.I)
+        battrs = btn.group(0) if btn else ""
+
+        def attr(name):
+            am = re.search(re.escape(name) + r"""=["']([^"']*)["']""", battrs, re.I)
+            return am.group(1) if am else None
+
+        value = html_unescape(value) if "&" in value else value
+        return {
+            "action": html_unescape(action_m.group(1)),
+            "field": field,
+            "value": value,
+            "wait": attr("data-arm-wait"),
+            "wait_running": attr("data-arm-wait-running"),
+            "newtab_required": attr("data-arm-newtab-required"),
+            "start_token": attr("data-arm-start-token"),
+            "token": _alpha_decode_token(value),
+        }
+    return None
+
+
+def _alpha_start_url(article_url: str, start_token: str) -> str:
+    sp = urlsplit(article_url)
+    query = [
+        (k, v) for k, v in parse_qsl(sp.query, keep_blank_values=True)
+        if k not in ("arm_newtab", "arm_nt", "arm_newtab_reset")
+    ]
+    query += [("arm_newtab", "1"), ("arm_nt", start_token)]
+    return urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(query), sp.fragment))
+
+
+def _alpha_ai3_form(html: str, page_url: str) -> dict | None:
+    for m in re.finditer(r"<form\b([^>]*)>([\s\S]*?)</form>", html or "", re.I):
+        attrs, body = m.group(1), m.group(2)
+        if not re.search(r"""id=["']go-link["']""", attrs, re.I) and not re.search(
+            r"""action=["'][^"']*/links/go["']""", attrs, re.I
+        ):
+            continue
+        action_m = re.search(r"""action=["']([^"']+)["']""", attrs, re.I)
+        action = html_unescape(action_m.group(1)) if action_m else "/links/go"
+        fields: dict[str, str] = {}
+        for im in re.finditer(r"<input\b([^>]*)>", body, re.I):
+            tag = im.group(1)
+            nm = re.search(r"""name=["']([^"']+)["']""", tag, re.I)
+            if not nm:
+                continue
+            vm = re.search(r"""value=["']([^"']*)["']""", tag, re.I)
+            fields[nm.group(1)] = html_unescape(vm.group(1) if vm else "")
+        if not fields.get("_csrfToken") and not fields.get("ad_form_data"):
+            continue
+        timer_m = re.search(r"TIMER_SECONDS\s*=\s*(\d+)", html or "")
+        return {
+            "action": action if re.match(r"^https?://", action, re.I) else urljoin(page_url, action),
+            "fields": fields,
+            "csrf": fields.get("_csrfToken", ""),
+            "timer": int(timer_m.group(1)) if timer_m else 5,
+        }
+    return None
+
+
+def _alpha_final_error(final: str) -> str | None:
+    if not re.match(r"^https?://", final or "", re.I):
+        return "verification returned no destination"
+    if CATBOX_RE.match(final) or AD_INVITE_RE.match(final):
+        return f"verification refused an ad/placeholder destination: {final}"
+    host = (urlparse(final).hostname or "").lower()
+    if (
+        _is_alpha_links_url(final)
+        or _is_safelink_alias_host(host)
+        or host == FREESHARE_HOST
+        or host == "vplink.in"
+        or host.endswith(".vplink.in")
+        or host == "remso.xyz"
+        or host.endswith(".remso.xyz")
+        or host == LINKFORGE_HOST
+        or _gate_site_target(final)
+    ):
+        return f"verification returned an intermediate page: {final}"
+    return None
+
+
+def _resolve_alpha_links(start: str, opts: dict):
+    if not _is_alpha_links_url(start):
+        return None
+    trace = [{"hop": 1, "url": start}]
+
+    def fail(message: str):
+        return {
+            "ok": False, "url": None, "steps": len(trace), "trace": trace,
+            "error": message,
+        }
+
+    clearance = _local_clearance(start, opts)
+    if not clearance:
+        return fail("alpha-links Cloudflare challenge could not be cleared (local solver unavailable)")
+    ua = clearance.get("user_agent") or UA
+    cookies = clearance.get("cookies") or []
+    cf = next(
+        (c for c in cookies if c.get("name") == "cf_clearance" and "odiadance" in (c.get("domain") or "")),
+        None,
+    )
+    if not cf:
+        return fail("alpha-links Cloudflare clearance returned no cf_clearance cookie")
+    session = requests.Session()
+    session.trust_env = False
+    session.cookies.set(
+        "cf_clearance", cf.get("value") or "",
+        domain=(cf.get("domain") or ".odiadance.com").lstrip("."),
+        path=cf.get("path") or "/",
+    )
+    try:
+        resp, cur_url = _alpha_follow(session, start, "", ua, opts)
+    except Exception as e:
+        return fail(f"alpha-links request failed: {e}")
+    if resp is None or resp.status_code != 200:
+        return fail(f"alpha-links landing failed at {cur_url}: HTTP {getattr(resp, 'status_code', 0)}")
+    _gate_site_trace_add(trace, cur_url)
+
+    final_alpha_url = None
+    final_referer = None
+    for _stage in range(1, 7):
+        form = _alpha_arm_form(resp.text or "")
+        if not form:
+            return fail(f"alpha-links: no ARM step form at {cur_url}")
+        if (
+            form.get("wait_running") != "1"
+            and form.get("newtab_required") == "1"
+            and form.get("start_token")
+        ):
+            start_url = _alpha_start_url(cur_url, form["start_token"])
+            try:
+                resp, cur_url = _alpha_follow(session, start_url, cur_url, ua, opts)
+            except Exception as e:
+                return fail(f"alpha-links start timer failed: {e}")
+            if resp is None or resp.status_code != 200:
+                return fail(f"alpha-links start timer failed at {cur_url}: HTTP {getattr(resp, 'status_code', 0)}")
+            updated = _alpha_arm_form(resp.text or "")
+            if updated:
+                form = updated
+        tok = form.get("token") or {}
+        wait_s = 0.0
+        now = time.time()
+        nb = tok.get("not_before")
+        if isinstance(nb, (int, float)) and 0 < nb - now < 120:
+            wait_s = nb - now + 0.8
+        elif form.get("wait_running") == "1":
+            try:
+                remaining = float(form.get("wait") or 0)
+            except Exception:
+                remaining = 0.0
+            if remaining > 0:
+                wait_s = remaining + 0.8
+        if opts.get("auto_wait", True) and wait_s > 0:
+            debug("alpha-links: waiting", round(wait_s, 1), "s for step", tok.get("stage", _stage))
+            time.sleep(wait_s)
+        action_url = urljoin(cur_url, form["action"])
+        origin = f"{urlparse(cur_url).scheme}://{urlparse(cur_url).netloc}"
+        try:
+            presp = _alpha_http(
+                session, "POST", action_url,
+                _alpha_headers(ua, cur_url, extra={
+                    "Origin": origin,
+                    "Content-Type": "application/x-www-form-urlencoded",
+                }),
+                data={form["field"]: form["value"]}, opts=opts,
+            )
+        except Exception as e:
+            return fail(f"alpha-links step post failed: {e}")
+        loc = presp.headers.get("Location")
+        if presp.status_code not in (301, 302, 303, 307, 308) or not loc:
+            return fail(f"alpha-links step rejected at {cur_url}: HTTP {presp.status_code}")
+        next_url = urljoin(action_url, loc)
+        next_host = (urlparse(next_url).hostname or "").lower()
+        if next_host == "alpha-links.in" or next_host.endswith(".alpha-links.in"):
+            final_alpha_url = next_url
+            final_referer = cur_url
+            break
+        try:
+            resp, cur_url = _alpha_follow(session, next_url, cur_url, ua, opts)
+        except Exception as e:
+            return fail(f"alpha-links step redirect failed: {e}")
+        if resp is None or resp.status_code != 200:
+            return fail(f"alpha-links step redirect failed at {cur_url}: HTTP {getattr(resp, 'status_code', 0)}")
+        _gate_site_trace_add(trace, cur_url)
+    if not final_alpha_url:
+        return fail("alpha-links journey did not return the final shortlink")
+    _gate_site_trace_add(trace, final_alpha_url)
+
+    base_cookies = []
+    for c in session.cookies:
+        dom = (c.domain or "").lstrip(".")
+        if dom.endswith("odiadance.com") or (dom.endswith("alpha-links.in") and c.name.startswith("bs_start_")):
+            base_cookies.append((c.name, c.value, dom, c.path or "/"))
+
+    variants = _ordered_proxy_variants(opts, _linkforge_proxy_variants(opts))
+    last_reject = "no destination returned"
+    for variant in variants:
+        proxy = variant.get("proxy") or ""
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        asess = requests.Session()
+        asess.trust_env = False
+        for name, value, dom, path in base_cookies:
+            asess.cookies.set(name, value, domain=dom, path=path)
+        asess.cookies.set("ab", "2", domain="ai3.alpha-links.in", path="/")
+        try:
+            page_resp = _alpha_http(
+                asess, "GET", final_alpha_url, _alpha_headers(ua, final_referer),
+                proxies=proxies, opts=opts,
+            )
+        except Exception as e:
+            debug("alpha-links final page failed on", proxy or "direct", str(e))
+            continue
+        if page_resp.status_code != 200:
+            debug("alpha-links final page status", page_resp.status_code, "on", proxy or "direct")
+            continue
+        go = _alpha_ai3_form(page_resp.text or "", final_alpha_url)
+        if not go:
+            debug("alpha-links final page had no go-link form")
+            last_reject = "final page had no go-link form"
+            continue
+        if opts.get("auto_wait", True) and go["timer"] > 0:
+            time.sleep(go["timer"] + 0.7)
+        origin = f"{urlparse(final_alpha_url).scheme}://{urlparse(final_alpha_url).netloc}"
+        headers = _alpha_headers(
+            ua, final_alpha_url, accept="application/json",
+            extra={
+                "X-Requested-With": "XMLHttpRequest",
+                "X-CSRF-Token": go["csrf"],
+                "Origin": origin,
+            },
+        )
+        files = [(k, (None, v)) for k, v in go["fields"].items()]
+        try:
+            gr = _alpha_http(
+                asess, "POST", go["action"], headers, files=files,
+                proxies=proxies, opts=opts,
+            )
+        except Exception as e:
+            debug("alpha-links final post failed on", proxy or "direct", str(e))
+            last_reject = str(e)
+            continue
+        try:
+            data = json.loads(gr.text or "")
+        except Exception:
+            debug("alpha-links final returned non-JSON:", gr.status_code)
+            last_reject = f"HTTP {gr.status_code}"
+            continue
+        if data.get("status") == "success" and isinstance(data.get("url"), str) and data["url"]:
+            final = data["url"].strip()
+            err = _alpha_final_error(final)
+            if err:
+                debug("alpha-links refused destination:", final[:100])
+                return fail(f"alpha-links {err}")
+            _gate_site_trace_add(trace, final)
+            debug("alpha-links ->", final)
+            return {
+                "ok": True, "url": final, "via": "alpha-links",
+                "steps": len(trace), "trace": trace,
+            }
+        msg = data.get("message") or data.get("status") or f"HTTP {gr.status_code}"
+        reason = data.get("reason")
+        last_reject = str(msg) + (f" (reason {reason})" if reason is not None else "")
+        debug("alpha-links final rejected on", proxy or "direct", last_reject)
+    return fail(f"alpha-links verification rejected the visit: {last_reject}")
 
 
 # ---------------------------------------------------------------------------
@@ -3872,6 +4252,28 @@ def _resolvr_solve(url: str, sitekey: str, action: str | None, opts: dict) -> st
     return None
 
 
+def _local_clearance(url: str, opts: dict) -> dict | None:
+    if not opts.get("local_solver", True):
+        debug("alpha-links: local solver disabled")
+        return None
+    try:
+        import turnstile_solver as ts
+    except Exception as e:
+        debug("local solver import failed:", str(e))
+        return None
+    base = ts.ensure_running()
+    if not base:
+        debug("local solver unavailable")
+        return None
+    timeout = max(45.0, _timeout(opts)[1])
+    result = ts.clearance_remote(base, url, timeout=timeout)
+    if result:
+        debug("cloudflare clearance: local solver")
+    else:
+        debug("local solver returned no clearance")
+    return result
+
+
 def _local_solve(url: str, sitekey: str | None, action: str | None, opts: dict) -> str | None:
     """Solve through the local warm-browser daemon (turnstile_solver.py)."""
     try:
@@ -4372,6 +4774,10 @@ def _resolve_vplink_impl(input_url: str, options: dict | None = None) -> dict:
 
     if not (options or {}).get("keep_jar"):
         clear_jar()
+
+    alpha = _resolve_alpha_links(start, opts)
+    if alpha is not None:
+        return alpha
 
     gate_site = _try_gate_site(start, opts)
     if gate_site is not None:

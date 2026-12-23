@@ -26,6 +26,10 @@ non-interactive check. Two details matter:
 
 The token is read from the widget's hidden input or, when the page auto-submits,
 from the form POST body. Tokens are single-use and valid for ~5 minutes.
+
+It also provides `POST /clearance` for interactive Cloudflare interstitials
+(alpha-links): it clicks the challenge Turnstile, waits for the page to pass,
+and returns the browser's cookies and User-Agent for follow-up HTTP requests.
 """
 
 from __future__ import annotations
@@ -248,6 +252,123 @@ class LocalSolver:
         except Exception:
             return False
 
+    def clearance(self, url: str, timeout: float | None = None) -> dict:
+        """Visit a Cloudflare interstitial, clear its Turnstile, return cookies.
+
+        Used by the alpha-links resolver: the challenge is an interactive
+        Cloudflare Turnstile in an iframe, and passing it yields a cf_clearance
+        cookie bound to this browser's IP and User-Agent. The resolver then
+        walks the rest of the destination chain over HTTP with that cookie.
+        """
+        if not self.page:
+            raise SolverError("browser is not running")
+        timeout = timeout or max(self.timeout, 45.0)
+        page = self.page
+        start = time.time()
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        except Exception:
+            pass
+        last_click = 0.0
+        clicks = 0
+        final_url = ""
+        passed = False
+        while time.time() - start < timeout:
+            time.sleep(0.5)
+            try:
+                title = page.title() or ""
+                cur = page.url or ""
+                body = page.locator("body").inner_text(timeout=1000) or ""
+            except Exception:
+                continue
+            tlow, blow = title.lower(), body.lower()
+            if (
+                title.strip()
+                and "just a moment" not in tlow
+                and "checking your browser" not in tlow
+                and not tlow.startswith("loading")
+                and "security verification" not in blow
+                and "performing security verification" not in blow
+                and "/aialpha.php" not in cur
+                and not cur.startswith("about:")
+            ):
+                # Let any final JS/meta redirect settle before returning.
+                time.sleep(1.0)
+                try:
+                    title2 = page.title() or ""
+                    cur2 = page.url or ""
+                    body2 = (page.locator("body").inner_text(timeout=1000) or "").lower()
+                except Exception:
+                    continue
+                if (
+                    title2.strip()
+                    and "just a moment" not in title2.lower()
+                    and "checking your browser" not in title2.lower()
+                    and not title2.lower().startswith("loading")
+                    and "security verification" not in body2
+                    and "performing security verification" not in body2
+                    and "/aialpha.php" not in cur2
+                ):
+                    final_url = cur2
+                    passed = True
+                    break
+            now = time.time()
+            if now - last_click > 4.0 and clicks < 8:
+                clicked = False
+                box = None
+                try:
+                    for frame in page.frames:
+                        if "challenges.cloudflare.com" in (frame.url or ""):
+                            try:
+                                box = frame.locator("body").bounding_box()
+                            except Exception:
+                                box = None
+                            if box and box.get("width", 0) > 0:
+                                break
+                except Exception:
+                    box = None
+                if not box:
+                    try:
+                        iframe = page.locator('iframe[src*="challenges.cloudflare.com"]').first
+                        if iframe.count():
+                            box = iframe.bounding_box()
+                    except Exception:
+                        box = None
+                if box and box.get("width", 0) > 0:
+                    x = float(box["x"]) + 40.0
+                    y = float(box["y"]) + float(box["height"]) / 2.0
+                    try:
+                        page.mouse.move(100, 200)
+                        time.sleep(0.1)
+                        page.mouse.move(x - 30, y, steps=5)
+                        time.sleep(0.1)
+                        page.mouse.move(x, y, steps=4)
+                        time.sleep(0.15)
+                        page.mouse.click(x, y)
+                        clicked = True
+                    except Exception:
+                        clicked = False
+                if clicked:
+                    clicks += 1
+                    last_click = time.time()
+        if not passed:
+            raise SolverError(f"Cloudflare challenge not cleared after {timeout:.0f}s")
+        cookies = self.ctx.cookies() if self.ctx else []
+        try:
+            user_agent = page.evaluate("() => navigator.userAgent")
+        except Exception:
+            user_agent = ""
+        self.solves += 1
+        try:
+            page.goto("about:blank", wait_until="domcontentloaded", timeout=5000)
+        except Exception:
+            pass
+        return {
+            "url": final_url,
+            "user_agent": user_agent,
+            "cookies": cookies,
+        }
+
     def solve(self, url: str, sitekey: str | None = None, action: str | None = None,
               timeout: float | None = None) -> str:
         if not self.page:
@@ -344,13 +465,14 @@ class LocalSolver:
 
 
 class _Job:
-    __slots__ = ("url", "sitekey", "action", "timeout", "done", "result")
+    __slots__ = ("url", "sitekey", "action", "timeout", "done", "result", "kind")
 
-    def __init__(self, url, sitekey, action, timeout):
+    def __init__(self, url, sitekey, action, timeout, kind="solve"):
         self.url = url
         self.sitekey = sitekey
         self.action = action
         self.timeout = timeout
+        self.kind = kind
         self.done = threading.Event()
         self.result = None
 
@@ -411,20 +533,24 @@ class SolverService:
             if job is None:
                 break
             try:
-                token = self.solver.solve(job.url, job.sitekey, job.action, job.timeout)
-                job.result = {"ok": True, "token": token}
+                if job.kind == "clearance":
+                    data = self.solver.clearance(job.url, job.timeout)
+                    job.result = {"ok": True, **data}
+                else:
+                    token = self.solver.solve(job.url, job.sitekey, job.action, job.timeout)
+                    job.result = {"ok": True, "token": token}
             except Exception as e:
                 job.result = {"ok": False, "error": str(e)}
             job.done.set()
         self._retire()
 
-    def submit(self, url, sitekey=None, action=None, timeout=None):
+    def submit(self, url, sitekey=None, action=None, timeout=None, kind="solve"):
         if self.error:
             return {"ok": False, "error": self.error}
         if not self.thread.is_alive():
             return {"ok": False, "error": "solver worker stopped"}
         self.last_request = time.time()
-        job = _Job(url, sitekey, action, timeout or self.timeout)
+        job = _Job(url, sitekey, action, timeout or self.timeout, kind=kind)
         self.jobs.put(job)
         if not job.done.wait(job.timeout + 40.0):
             return {"ok": False, "error": "solver timed out"}
@@ -437,6 +563,7 @@ class SolverService:
             "ready": self.ready.is_set() and self.error is None,
             "error": self.error,
             "solves": self.solver.solves if self.solver else 0,
+            "clearance": True,
             "uptime": round(time.time() - self.solver.started_at, 1) if started else 0,
         }
 
@@ -466,7 +593,8 @@ def _handler(service: SolverService):
                 self._send(404, {"ok": False, "error": "not found"})
 
         def do_POST(self):
-            if self.path.split("?")[0] != "/solve":
+            path = self.path.split("?")[0]
+            if path not in ("/solve", "/clearance"):
                 self._send(404, {"ok": False, "error": "not found"})
                 return
             try:
@@ -480,8 +608,10 @@ def _handler(service: SolverService):
                 self._send(400, {"ok": False, "error": "url is required"})
                 return
             started = time.time()
+            kind = "clearance" if path == "/clearance" else "solve"
             result = service.submit(
-                url, data.get("sitekey"), data.get("action"), data.get("timeout")
+                url, data.get("sitekey"), data.get("action"), data.get("timeout"),
+                kind=kind,
             )
             result["elapsed"] = round(time.time() - started, 2)
             self._send(200, result)
@@ -532,6 +662,7 @@ def _health(base: str, timeout: float = 0.6) -> bool:
                 isinstance(data, dict)
                 and data.get("ok") is True
                 and data.get("ready") is True
+                and data.get("clearance") is True
                 and isinstance(data.get("solves"), (int, float))
             )
     except Exception:
@@ -593,6 +724,20 @@ def ensure_running(base: str | None = None, wait: float = 12.0) -> str | None:
         if explicit:
             return None
     return None
+
+
+def clearance_remote(base: str, url: str, timeout: float | None = None) -> dict | None:
+    payload = json.dumps({"url": url, "timeout": timeout}).encode("utf-8")
+    request = urllib.request.Request(
+        f"{base}/clearance", data=payload,
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=(timeout or DEFAULT_TIMEOUT) + 45.0) as resp:
+            data = json.loads(resp.read() or b"{}")
+    except Exception:
+        return None
+    return data if data.get("ok") else None
 
 
 def solve_remote(base: str, url: str, sitekey: str | None = None,

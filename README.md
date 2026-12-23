@@ -97,6 +97,36 @@ token), missing nonces, and intermediate/Catbox/ad destinations are reported as
 failures with the hop trace; `via` is `gate-site` and the final Telegram
 `start` payload is included in JSON output.
 
+### alpha-links.in links
+
+`https://alpha-links.in/<code>` is a multi-stage Alpha Links / ARM journey:
+
+```
+GET  /<code>                                307 odiadance.com/aialpha.php?zzop=<code>
+Cloudflare Turnstile interstitial           solved by local solver /clearance
+  → JS redirect (google.com/url)            article page
+GET  article?arm_newtab=1&arm_nt=<token>    starts 15s server-side timer
+POST article  (arm_step_... hidden token)   next article page
+... 3 journey stops ...                     final page redirects to
+GET  https://ai3.alpha-links.in/<code>      (with Referer + journey cookies)
+POST /links/go  (multipart, X-CSRF-Token)   → {"status":"success","url":"https://t.me/..."}
+```
+
+The Cloudflare interstitial uses an interactive Turnstile whose clearance cookie
+is bound to the browser IP and User-Agent. The local solver daemon therefore
+exposes `/clearance`: it clears the challenge in its stealth browser and returns
+`cf_clearance` plus the exact User-Agent. Both resolvers then walk the odiadance
+ARM journey over direct HTTP using that cookie, waiting on each step's signed
+`not_before` timestamp and posting the hidden `arm_step_*` token. The final
+Alpha Links page requires a fresh session with the `ab=2` cookie, the journey
+cookies, and the previous article as `Referer`; the `/links/go` form is posted
+as `multipart/form-data` after its 5-second timer. If the site answers with
+`google_required` on one proxy exit, the resolver retries the final page with a
+fresh AI3 session through the sibling bringyour edges/direct fallback.
+Intermediate/placeholder/ad destinations are rejected; a rejected visit is
+reported as a failure with the hop trace. `via` is `alpha-links` and the
+Telegram `start` payload is included in JSON output.
+
 ### leourl.com links
 
 `https://leourl.com/<code>` shows desktop browsers a "phones only" page, but
@@ -301,7 +331,10 @@ python3 turnstile_solver.py solve --url https://url.shortners.workers.dev/<code>
 ```
 
 `TURNSTILE_SOLVER=http://127.0.0.1:9000` points the resolvers at another
-instance; `TURNSTILE_SOLVER=off` disables it. The browser is launched with
+instance; `TURNSTILE_SOLVER=off` disables it. The daemon also exposes
+`POST /clearance` (used by alpha-links) to clear an interactive Cloudflare
+challenge and return the resulting cookies and browser User-Agent. The browser
+is launched with
 `--no-proxy-server` (an HTTP proxy breaks Turnstile's challenge frames); only
 the plain HTTP requests use the proxy. The
 `--disable-blink-features=AutomationControlled` launch flag is required:
