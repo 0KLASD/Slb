@@ -96,7 +96,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.7"
+VERSION = "1.8.8"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -971,7 +971,7 @@ def _try_gate_site(start: str, opts: dict):
             cur = dest
             continue
         if host == "vplink.in" or host.endswith(".vplink.in"):
-            dest = _vplink_handoff_destination(cur, opts, session, trace)
+            dest = _vplink_handoff_destination(cur, opts, session, trace, variants)
             if not dest:
                 return {"failed": True, "error": f"gate-site vplink alias failed at {cur}", "trace": trace}
             if CATBOX_RE.match(dest) or AD_INVITE_RE.match(dest):
@@ -3389,15 +3389,33 @@ def _http_post(url: str, data: dict, opts: dict, referer: str = "", session=None
     raise last_err
 
 
-def _vplink_handoff_destination(alias_url: str, opts: dict, session, trace: list[dict]):
+def _vplink_handoff_destination(
+    alias_url: str, opts: dict, session, trace: list[dict],
+    proxy_variants: list[dict] | None = None,
+):
     """Resolve a freeshare-issued vplink alias to its embedded destination.
 
     The mobile VPLINK template still carries the destination in `firstp`
     (the desktop page hides it). This walks the lightweight gate chain with a
     mobile UA and extracts the next freeshare `/finish` token (or a direct
-    Telegram link) from that page.
+    Telegram link) from that page. Some proxy exits show "VPN Detected" or
+    stall on the opening page, so sibling edges are tried in turn.
     """
+    variants = _ordered_proxy_variants(
+        opts, proxy_variants if proxy_variants is not None else _linkforge_proxy_variants(opts)
+    )
+    for vi, variant in enumerate(variants):
+        dest = _vplink_handoff_walk(alias_url, variant, session)
+        if dest:
+            return dest
+        if vi + 1 < len(variants):
+            debug("vplink handoff: retrying via alternate proxy")
+    return None
+
+
+def _vplink_handoff_walk(alias_url: str, opts: dict, session):
     cur, referer = alias_url, ""
+    seen = set()
     headers_base = {
         "User-Agent": VPLINK_MOBILE_UA,
         "Accept": (
@@ -3407,6 +3425,11 @@ def _vplink_handoff_destination(alias_url: str, opts: dict, session, trace: list
         "Accept-Language": "en-US,en;q=0.9",
     }
     for _ in range(25):
+        key = (cur, referer)
+        if key in seen:
+            debug("vplink handoff loop at", cur[:100])
+            return None
+        seen.add(key)
         headers = dict(headers_base)
         if referer:
             headers["Referer"] = referer
@@ -3436,6 +3459,10 @@ def _vplink_handoff_destination(alias_url: str, opts: dict, session, trace: list
             debug("vplink handoff status:", resp.status_code, cur[:100])
             return None
         html = resp.text or ""
+        low = html.lower()
+        if "vpn detected" in low or "just a moment" in low:
+            debug("vplink handoff blocked on proxy exit at", cur[:100])
+            return None
         # Match the mobile-template walk: JS redirect, then article gate links.
         gate = js_redirect_of(html)
         if gate:
@@ -3545,7 +3572,7 @@ def _finish_until_telegram(
         except Exception:
             return None
         if host == "vplink.in" or host.endswith(".vplink.in"):
-            dest = _vplink_handoff_destination(cur, opts, session, trace)
+            dest = _vplink_handoff_destination(cur, opts, session, trace, variants)
             if not dest:
                 return None
             if CATBOX_RE.match(dest) or AD_INVITE_RE.match(dest):

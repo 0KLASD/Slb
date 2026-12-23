@@ -74,7 +74,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.7';
+const VERSION = '1.8.8';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -1211,7 +1211,7 @@ async function resolveGateSite(start, opts) {
       continue;
     }
     if (host === 'vplink.in' || host.endsWith('.vplink.in')) {
-      const dest = await vplinkHandoffDestination(cur, opts, trace);
+      const dest = await vplinkHandoffDestination(cur, opts, trace, variants);
       if (!dest) {
         return { failed: true, error: `gate-site vplink alias failed at ${cur}`, trace };
       }
@@ -2025,10 +2025,32 @@ export async function browserChain(start, opts = {}) {
   return { telegram, ad_url: adUrl, urls };
 }
 
-async function vplinkHandoffDestination(aliasUrl, opts, trace) {
+async function vplinkHandoffDestination(aliasUrl, opts, trace, proxyVariants = null) {
+  const variants = orderedProxyVariants(
+    opts,
+    proxyVariants !== null ? proxyVariants : linkforgeProxyVariants(opts),
+  );
+  for (let vi = 0; vi < variants.length; vi += 1) {
+    const dest = await vplinkHandoffWalk(aliasUrl, variants[vi], trace);
+    if (dest) return dest;
+    if (vi + 1 < variants.length) {
+      debug('vplink handoff: retrying via alternate proxy');
+    }
+  }
+  return null;
+}
+
+async function vplinkHandoffWalk(aliasUrl, opts, trace) {
   let cur = aliasUrl;
   let referer = '';
+  const seen = new Set();
   for (let hop = 0; hop < 25; hop += 1) {
+    const key = `${cur}\n${referer}`;
+    if (seen.has(key)) {
+      debug('vplink handoff loop at', cur.slice(0, 100));
+      return null;
+    }
+    seen.add(key);
     let page;
     try {
       page = await fetchPage(cur, referer, opts, VPLINK_MOBILE_UA);
@@ -2046,6 +2068,11 @@ async function vplinkHandoffDestination(aliasUrl, opts, trace) {
       return null;
     }
     const html = page.html || '';
+    const low = html.toLowerCase();
+    if (low.includes('vpn detected') || low.includes('just a moment')) {
+      debug('vplink handoff blocked on proxy exit at', cur.slice(0, 100));
+      return null;
+    }
     const gate = jsRedirectOf(html);
     if (gate) {
       referer = cur;
@@ -2193,7 +2220,7 @@ async function finishUntilTelegram(startUrl, opts, trace, proxyVariants = null) 
       return null;
     }
     if (host === 'vplink.in' || host.endsWith('.vplink.in')) {
-      const dest = await vplinkHandoffDestination(cur, opts, trace);
+      const dest = await vplinkHandoffDestination(cur, opts, trace, variants);
       if (!dest) return null;
       if (/^https?:\/\/files\.catbox\.moe\//i.test(dest) || AD_INVITE_RE.test(dest)) {
         debug('freeshare chain refused an ad/placeholder destination:', dest.slice(0, 100));

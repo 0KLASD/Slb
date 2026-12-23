@@ -89,8 +89,10 @@ POST <api>/gate/done/<token>  (text/plain)   {"nonce":"..."}
 Both resolvers read the gate page to discover the API host, call `/gate/hop`,
 resolve the returned safelink alias through the shared `firstp` decoder (using
 the same edge-rotation fallback as LinkForge), then start the verify countdown,
-wait the server-provided `wait` time and POST the nonce to `/gate/done`. A
-`/verify/<token>` URL works directly too. API rejections (for example an expired
+wait the server-provided `wait` time and POST the nonce to `/gate/done`. The
+alias can be an `arolinks.com` or `vplink.in` page; the VPLINK walker rotates
+sibling edges and skips exits showing `VPN Detected` or stalling on the opening
+page. A `/verify/<token>` URL works directly too. API rejections (for example an expired
 token), missing nonces, and intermediate/Catbox/ad destinations are reported as
 failures with the hop trace; `via` is `gate-site` and the final Telegram
 `start` payload is included in JSON output.
