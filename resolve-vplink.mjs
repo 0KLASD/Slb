@@ -44,6 +44,10 @@
 // whose POST /links/go answers with the Telegram deep link; the run takes
 // roughly a minute as well.
 //
+// gate-site-*.vercel.app/access/<token> links call a gate API hop, resolve the
+// returned safelink alias's firstp payload to /verify/<token>, wait the gate
+// countdown, and POST the nonce to /gate/done for the final Telegram deep link.
+//
 // Usage:
 //   node resolve-vplink.mjs https://vplink.in/HceiF
 //   node resolve-vplink.mjs https://vplink.in/HceiF --json
@@ -70,7 +74,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.6';
+const VERSION = '1.8.7';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -922,6 +926,314 @@ async function tryOnrender(start, opts) {
 async function followOnrender(url, opts) {
   if (!ONRENDER_RE.test(url)) return null;
   return tryOnrender(url, opts);
+}
+
+// ---------------------------------------------------------------------------
+// gate-site-*.vercel.app access / verify links
+// ---------------------------------------------------------------------------
+
+const GATE_SITE_DEFAULT_API = 'https://proliliy123.onrender.com';
+
+function parseGateSiteTarget(input) {
+  let u;
+  try {
+    u = new URL(input);
+  } catch {
+    return null;
+  }
+  const host = u.hostname.toLowerCase();
+  if (!(host.startsWith('gate-site') && host.endsWith('.vercel.app'))) return null;
+  const m = /^\/(access|verify)\/([^/]+)\/?$/.exec(u.pathname || '');
+  if (!m) return null;
+  return {
+    base: `${u.protocol}//${u.host}`,
+    host,
+    mode: m[1],
+    token: decodeURIComponent(m[2]),
+    url: input,
+  };
+}
+
+function gateSiteApiFromPage(html, pageUrl) {
+  let defaultApi = GATE_SITE_DEFAULT_API;
+  let bots = {};
+  const m = /const\s+BOTS\s*=\s*(\{[\s\S]*?\})\s*;/.exec(html || '');
+  if (m) {
+    try {
+      bots = JSON.parse(m[1]);
+    } catch {
+      bots = {};
+    }
+  }
+  const m2 = /BOTS\[[^\]]*\]\s*\|\|\s*["'](https?:\/\/[^"']+)["']/.exec(html || '');
+  if (m2) defaultApi = m2[1];
+  let b = null;
+  try {
+    b = new URL(pageUrl).searchParams.get('b');
+  } catch {}
+  let api = b && bots && typeof bots === 'object' ? bots[b] : null;
+  if (typeof api !== 'string' || !api) api = defaultApi;
+  return api.replace(/\/+$/, '');
+}
+
+function gateSiteAddTrace(trace, url) {
+  if (url && (trace.length === 0 || (trace[trace.length - 1].url || '') !== url)) {
+    trace.push({ hop: trace.length + 1, url });
+  }
+}
+
+async function gateSiteRequestJson(url, opts, request = {}) {
+  const method = request.method || 'GET';
+  const body = request.body !== undefined ? request.body : null;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= opts.retry5xx; attempt += 1) {
+    try {
+      const headers = {
+        'User-Agent': UA,
+        Accept: 'application/json, text/plain, */*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        ...(request.referer ? { Referer: request.referer } : {}),
+        ...(request.origin ? { Origin: request.origin } : {}),
+        ...(method === 'POST' ? { 'Content-Type': 'text/plain' } : {}),
+        ...(jar.size ? { Cookie: cookieHeader() } : {}),
+      };
+      const res = await proxyFetch(
+        url,
+        { method, headers, ...(body !== null ? { body } : {}) },
+        opts,
+      );
+      saveSetCookie(res.headers);
+      const text = await res.text();
+      if ((res.status >= 500 || !text) && attempt < opts.retry5xx) {
+        await sleep(1200 * (attempt + 1));
+        continue;
+      }
+      try {
+        return { data: JSON.parse(text), status: res.status, error: null };
+      } catch {
+        return {
+          data: null,
+          status: res.status,
+          error: `HTTP ${res.status}: non-JSON response`,
+        };
+      }
+    } catch (e) {
+      lastErr = e;
+      await sleep(800 * (attempt + 1));
+    }
+  }
+  return {
+    data: null,
+    status: 0,
+    error: (lastErr && lastErr.message) || 'gate-site request failed',
+  };
+}
+
+async function gateSiteVerify(target, opts, trace, api = null) {
+  const verifyUrl = target.url;
+  if (!api) {
+    let page;
+    try {
+      page = await fetchPage(verifyUrl, '', opts);
+    } catch (e) {
+      return { failed: true, error: `gate-site verify page failed: ${e.message}`, trace };
+    }
+    const html = page.kind === 'html' ? page.html || '' : '';
+    if (
+      !html.includes('/gate/start/') &&
+      !html.includes('const BOTS') &&
+      !html.includes('Secure Access')
+    ) {
+      return {
+        failed: true,
+        error: `gate-site verify page changed at ${verifyUrl}`,
+        trace,
+      };
+    }
+    api = gateSiteApiFromPage(html, verifyUrl);
+  }
+
+  const token = target.token;
+  const gateOrigin = target.base;
+  const startUrl = `${api}/gate/start/${token}`;
+  gateSiteAddTrace(trace, startUrl);
+  let res = await gateSiteRequestJson(startUrl, opts, { referer: verifyUrl });
+  if (res.error) {
+    return { failed: true, error: `gate-site start failed: ${res.error}`, trace };
+  }
+  let data = res.data;
+  if (!data || typeof data !== 'object' || !data.ok) {
+    const msg = data && typeof data === 'object' ? data.msg : null;
+    return {
+      failed: true,
+      error: `gate-site start rejected: ${msg || `HTTP ${res.status}`}`,
+      trace,
+    };
+  }
+  const nonce = data.nonce;
+  if (typeof nonce !== 'string' || !nonce) {
+    return { failed: true, error: 'gate-site start returned no nonce', trace };
+  }
+  let wait = Number(data.wait ?? 0);
+  if (!Number.isFinite(wait) || wait < 0) wait = 0;
+  if (opts.autoWait !== false && wait > 0) await sleep((wait + 0.5) * 1000);
+
+  const doneUrl = `${api}/gate/done/${token}`;
+  gateSiteAddTrace(trace, doneUrl);
+  res = await gateSiteRequestJson(doneUrl, opts, {
+    method: 'POST',
+    body: JSON.stringify({ nonce }),
+    referer: verifyUrl,
+    origin: gateOrigin,
+  });
+  if (res.error) {
+    return { failed: true, error: `gate-site verification failed: ${res.error}`, trace };
+  }
+  data = res.data;
+  if (!data || typeof data !== 'object' || !data.ok) {
+    const msg = data && typeof data === 'object' ? data.msg : null;
+    return {
+      failed: true,
+      error: `gate-site verification rejected: ${msg || `HTTP ${res.status}`}`,
+      trace,
+    };
+  }
+  const final = data.url;
+  if (typeof final !== 'string' || !/^https?:\/\//i.test(final)) {
+    return { failed: true, error: 'gate-site verification returned no destination', trace };
+  }
+  if (/^https?:\/\/files\.catbox\.moe\//i.test(final) || AD_INVITE_RE.test(final)) {
+    return {
+      failed: true,
+      error: `gate-site verification refused an ad/placeholder destination: ${final}`,
+      trace,
+    };
+  }
+  let finalHost = '';
+  try {
+    finalHost = new URL(final).hostname.toLowerCase();
+  } catch {}
+  if (
+    parseGateSiteTarget(final) ||
+    isSafelinkAliasHost(finalHost) ||
+    /^https?:\/\/(?:[^/]+\.)?(?:vplink\.in|remso\.xyz|freeshare\.thankyoucloudflare\.workers\.dev)\//i.test(
+      final,
+    )
+  ) {
+    return {
+      failed: true,
+      error: `gate-site verification returned an intermediate page: ${final}`,
+      trace,
+    };
+  }
+  gateSiteAddTrace(trace, final);
+  debug('gate-site ->', final);
+  return { url: final, via: 'gate-site', steps: trace.length, trace };
+}
+
+async function resolveGateSite(start, opts) {
+  const target = parseGateSiteTarget(start);
+  if (!target) return null;
+  jar.clear();
+  const trace = [{ hop: 1, url: start }];
+  const variants = linkforgeProxyVariants(opts);
+  if (target.mode === 'verify') {
+    return await gateSiteVerify(target, opts, trace);
+  }
+
+  let landing;
+  try {
+    landing = await fetchPage(start, '', opts);
+  } catch (e) {
+    return { failed: true, error: `gate-site fetch failed: ${e.message}`, trace };
+  }
+  const html = landing.kind === 'html' ? landing.html || '' : '';
+  if (
+    !html.includes('/gate/hop/') &&
+    !html.includes('const BOTS') &&
+    !html.includes('Secure Access')
+  ) {
+    return null;
+  }
+  const api = gateSiteApiFromPage(html, start);
+  const hopUrl = `${api}/gate/hop/${target.token}`;
+  gateSiteAddTrace(trace, hopUrl);
+  let res = await gateSiteRequestJson(hopUrl, opts, { referer: start });
+  if (res.error) {
+    return { failed: true, error: `gate-site hop failed: ${res.error}`, trace };
+  }
+  let data = res.data;
+  if (!data || typeof data !== 'object' || !data.ok) {
+    const msg = data && typeof data === 'object' ? data.msg : null;
+    return {
+      failed: true,
+      error: `gate-site hop rejected: ${msg || `HTTP ${res.status}`}`,
+      trace,
+    };
+  }
+  let short = data.short;
+  if (typeof short !== 'string' || !/^https?:\/\//i.test(short)) {
+    return { failed: true, error: 'gate-site hop returned no destination', trace };
+  }
+  short = short.trim();
+  gateSiteAddTrace(trace, short);
+  let cur = short;
+  for (let i = 0; i < 5; i += 1) {
+    if (isTelegramUrl(cur)) {
+      return { url: cur, via: 'gate-site', steps: trace.length, trace };
+    }
+    const nextTarget = parseGateSiteTarget(cur);
+    if (nextTarget) {
+      if (nextTarget.mode === 'verify') {
+        return await gateSiteVerify(nextTarget, opts, trace);
+      }
+      return { failed: true, error: 'gate-site hop looped to access', trace };
+    }
+    let host = '';
+    try {
+      host = new URL(cur).hostname.toLowerCase();
+    } catch {}
+    if (isSafelinkAliasHost(host)) {
+      const dest = await safelinkAliasDestination(cur, opts, trace, null, variants);
+      if (!dest) {
+        return { failed: true, error: `gate-site alias failed at ${cur}`, trace };
+      }
+      if (/^https?:\/\/files\.catbox\.moe\//i.test(dest) || AD_INVITE_RE.test(dest)) {
+        debug('gate-site chain refused an ad/placeholder destination:', dest.slice(0, 100));
+        return {
+          failed: true,
+          error: `gate-site chain refused an ad/placeholder destination: ${dest}`,
+          trace,
+        };
+      }
+      gateSiteAddTrace(trace, dest);
+      cur = dest;
+      continue;
+    }
+    if (host === 'vplink.in' || host.endsWith('.vplink.in')) {
+      const dest = await vplinkHandoffDestination(cur, opts, trace);
+      if (!dest) {
+        return { failed: true, error: `gate-site vplink alias failed at ${cur}`, trace };
+      }
+      if (/^https?:\/\/files\.catbox\.moe\//i.test(dest) || AD_INVITE_RE.test(dest)) {
+        debug('gate-site chain refused an ad/placeholder destination:', dest.slice(0, 100));
+        return {
+          failed: true,
+          error: `gate-site chain refused an ad/placeholder destination: ${dest}`,
+          trace,
+        };
+      }
+      gateSiteAddTrace(trace, dest);
+      cur = dest;
+      continue;
+    }
+    return {
+      failed: true,
+      error: `gate-site hop ended at unexpected destination: ${cur}`,
+      trace,
+    };
+  }
+  return { failed: true, error: 'gate-site hop loop limit', trace };
 }
 
 // ---------------------------------------------------------------------------
@@ -3980,6 +4292,26 @@ async function resolveLinksflys(start, opts) {
 async function resolveVplinkImpl(inputUrl, options = {}) {
   const opts = { ...DEFAULTS, ...options };
   const start = inputUrl.startsWith('http') ? inputUrl : `https://${inputUrl}`;
+
+  const gateSite = await resolveGateSite(start, opts);
+  if (gateSite) {
+    if (gateSite.failed) {
+      return {
+        ok: false,
+        url: null,
+        steps: (gateSite.trace || []).length,
+        trace: gateSite.trace || [],
+        error: gateSite.error,
+      };
+    }
+    return {
+      ok: true,
+      url: gateSite.url,
+      via: gateSite.via,
+      steps: gateSite.steps,
+      trace: gateSite.trace,
+    };
+  }
 
   const onrender = await tryOnrender(start, opts);
   if (onrender) {

@@ -32,7 +32,10 @@ Other patterns: *.onrender.com/{s,g}/<id> links resolve through the share page.
 /s/<id> sets a per-link cookie and 302s into an ad safelink, while /g/<id>
 302s to the bot deep link. This resolver visits /s/ first, keeps that cookie,
 then calls /g/, so a dead id is reported as "share link expired" instead of
-handing back a bot link that cannot work.
+handing back a bot link that cannot work. gate-site-*.vercel.app/access/<token>
+links call the gate API hop, decode the arolinks firstp to /verify/<token>,
+wait the gate countdown, and POST the nonce to /gate/done to obtain the final
+Telegram destination.
 
 LinkForge links (https://url.shortners.workers.dev/<code>) hide the target
 behind a Cloudflare Turnstile. The default path solves that widget through the
@@ -86,14 +89,14 @@ import sys
 import tempfile
 import time
 from html import unescape as html_unescape
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 try:
     import requests
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.6"
+VERSION = "1.8.7"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -730,6 +733,263 @@ def _try_onrender(start: str, opts: dict):
             }
     debug("onrender /g miss (status", page.get("status"), ")")
     return None
+
+
+# ---------------------------------------------------------------------------
+# gate-site-*.vercel.app access / verify links
+# ---------------------------------------------------------------------------
+
+GATE_SITE_DEFAULT_API = "https://proliliy123.onrender.com"
+
+
+def _gate_site_target(url: str):
+    try:
+        u = urlparse(url)
+    except Exception:
+        return None
+    host = (u.hostname or "").lower()
+    if not (host.startswith("gate-site") and host.endswith(".vercel.app")):
+        return None
+    m = re.match(r"^/(access|verify)/([^/]+)/?$", u.path or "")
+    if not m:
+        return None
+    return {
+        "base": f"{u.scheme}://{u.netloc}",
+        "host": host,
+        "mode": m.group(1),
+        "token": unquote(m.group(2)),
+        "url": url,
+    }
+
+
+def _gate_site_api(html: str, page_url: str) -> str:
+    default = GATE_SITE_DEFAULT_API
+    bots = {}
+    m = re.search(r"const\s+BOTS\s*=\s*(\{[\s\S]*?\})\s*;", html or "")
+    if m:
+        try:
+            bots = json.loads(m.group(1))
+        except Exception:
+            bots = {}
+    m2 = re.search(
+        r"""BOTS\[[^\]]*\]\s*\|\|\s*["'](https?://[^"']+)["']""",
+        html or "",
+    )
+    if m2:
+        default = m2.group(1)
+    b = (parse_qs(urlparse(page_url).query).get("b") or [None])[0]
+    api = bots.get(b) if isinstance(bots, dict) and b else None
+    if not isinstance(api, str) or not api:
+        api = default
+    return api.rstrip("/")
+
+
+def _gate_site_trace_add(trace: list[dict], url: str) -> None:
+    if url and (not trace or (trace[-1].get("url") or "") != url):
+        trace.append({"hop": len(trace) + 1, "url": url})
+
+
+def _gate_site_request_json(
+    url: str, opts: dict, session, method: str = "GET", body: str = "",
+    referer: str = "", origin: str = "",
+):
+    try:
+        if method == "POST":
+            extra = {"Content-Type": "text/plain"}
+            if origin:
+                extra["Origin"] = origin
+            resp = _http_post(
+                url, body, opts, referer=referer, session=session, extra_headers=extra
+            )
+        else:
+            resp = _http_get(url, opts, referer=referer, session=session)
+    except Exception as e:
+        return None, 0, str(e)
+    try:
+        return json.loads(resp.text or ""), resp.status_code, None
+    except Exception:
+        return None, resp.status_code, f"HTTP {resp.status_code}: non-JSON response"
+
+
+def _gate_site_verify(target: dict, opts: dict, session, trace: list[dict], api: str | None = None):
+    verify_url = target["url"]
+    if api is None:
+        try:
+            page = _http_get(verify_url, opts, session=session)
+        except Exception as e:
+            return {"failed": True, "error": f"gate-site verify page failed: {e}", "trace": trace}
+        html = page.text or ""
+        if (
+            "/gate/start/" not in html
+            and "const BOTS" not in html
+            and "Secure Access" not in html
+        ):
+            return {
+                "failed": True,
+                "error": f"gate-site verify page changed at {verify_url}",
+                "trace": trace,
+            }
+        api = _gate_site_api(html, verify_url)
+
+    token = target["token"]
+    gate_origin = target["base"]
+    start_url = f"{api}/gate/start/{token}"
+    _gate_site_trace_add(trace, start_url)
+    data, status, err = _gate_site_request_json(start_url, opts, session, referer=verify_url)
+    if err:
+        return {"failed": True, "error": f"gate-site start failed: {err}", "trace": trace}
+    if not isinstance(data, dict) or not data.get("ok"):
+        msg = data.get("msg") if isinstance(data, dict) else None
+        return {
+            "failed": True,
+            "error": f"gate-site start rejected: {msg or f'HTTP {status}'}",
+            "trace": trace,
+        }
+    nonce = data.get("nonce")
+    if not isinstance(nonce, str) or not nonce:
+        return {"failed": True, "error": "gate-site start returned no nonce", "trace": trace}
+    try:
+        wait = float(data.get("wait", 0))
+    except Exception:
+        wait = 0.0
+    if wait < 0:
+        wait = 0.0
+    if opts.get("auto_wait", True) and wait > 0:
+        time.sleep(wait + 0.5)
+
+    done_url = f"{api}/gate/done/{token}"
+    _gate_site_trace_add(trace, done_url)
+    data, status, err = _gate_site_request_json(
+        done_url,
+        opts,
+        session,
+        method="POST",
+        body=json.dumps({"nonce": nonce}),
+        referer=verify_url,
+        origin=gate_origin,
+    )
+    if err:
+        return {"failed": True, "error": f"gate-site verification failed: {err}", "trace": trace}
+    if not isinstance(data, dict) or not data.get("ok"):
+        msg = data.get("msg") if isinstance(data, dict) else None
+        return {
+            "failed": True,
+            "error": f"gate-site verification rejected: {msg or f'HTTP {status}'}",
+            "trace": trace,
+        }
+    final = data.get("url")
+    if not isinstance(final, str) or not re.match(r"^https?://", final, re.I):
+        return {
+            "failed": True,
+            "error": "gate-site verification returned no destination",
+            "trace": trace,
+        }
+    if CATBOX_RE.match(final) or AD_INVITE_RE.match(final):
+        return {
+            "failed": True,
+            "error": f"gate-site verification refused an ad/placeholder destination: {final}",
+            "trace": trace,
+        }
+    final_host = (urlparse(final).hostname or "").lower()
+    if (
+        _gate_site_target(final)
+        or _is_safelink_alias_host(final_host)
+        or re.match(
+            r"^https?://(?:[^/]+\.)?(?:vplink\.in|remso\.xyz|"
+            r"freeshare\.thankyoucloudflare\.workers\.dev)/",
+            final,
+            re.I,
+        )
+    ):
+        return {
+            "failed": True,
+            "error": f"gate-site verification returned an intermediate page: {final}",
+            "trace": trace,
+        }
+    _gate_site_trace_add(trace, final)
+    debug("gate-site ->", final)
+    return {"url": final, "via": "gate-site", "steps": len(trace), "trace": trace}
+
+
+def _try_gate_site(start: str, opts: dict):
+    target = _gate_site_target(start)
+    if not target:
+        return None
+    session = requests.Session()
+    trace = [{"hop": 1, "url": start}]
+    variants = _linkforge_proxy_variants(opts)
+    if target["mode"] == "verify":
+        return _gate_site_verify(target, opts, session, trace)
+
+    try:
+        landing = _http_get(start, opts, session=session)
+    except Exception as e:
+        return {"failed": True, "error": f"gate-site fetch failed: {e}", "trace": trace}
+    html = landing.text or ""
+    if "/gate/hop/" not in html and "const BOTS" not in html and "Secure Access" not in html:
+        return None
+    api = _gate_site_api(html, start)
+    hop_url = f"{api}/gate/hop/{target['token']}"
+    _gate_site_trace_add(trace, hop_url)
+    data, status, err = _gate_site_request_json(hop_url, opts, session, referer=start)
+    if err:
+        return {"failed": True, "error": f"gate-site hop failed: {err}", "trace": trace}
+    if not isinstance(data, dict) or not data.get("ok"):
+        msg = data.get("msg") if isinstance(data, dict) else None
+        return {
+            "failed": True,
+            "error": f"gate-site hop rejected: {msg or f'HTTP {status}'}",
+            "trace": trace,
+        }
+    short = data.get("short")
+    if not isinstance(short, str) or not re.match(r"^https?://", short, re.I):
+        return {"failed": True, "error": "gate-site hop returned no destination", "trace": trace}
+    short = short.strip()
+    _gate_site_trace_add(trace, short)
+    cur = short
+    for _ in range(5):
+        if _is_telegram_url(cur):
+            return {"url": cur, "via": "gate-site", "steps": len(trace), "trace": trace}
+        next_target = _gate_site_target(cur)
+        if next_target:
+            if next_target["mode"] == "verify":
+                return _gate_site_verify(next_target, opts, session, trace)
+            return {"failed": True, "error": "gate-site hop looped to access", "trace": trace}
+        host = (urlparse(cur).hostname or "").lower()
+        if _is_safelink_alias_host(host):
+            dest = _safelink_alias_destination(cur, opts, session, proxy_variants=variants)
+            if not dest:
+                return {"failed": True, "error": f"gate-site alias failed at {cur}", "trace": trace}
+            if CATBOX_RE.match(dest) or AD_INVITE_RE.match(dest):
+                debug("gate-site chain refused an ad/placeholder destination:", dest[:100])
+                return {
+                    "failed": True,
+                    "error": f"gate-site chain refused an ad/placeholder destination: {dest}",
+                    "trace": trace,
+                }
+            _gate_site_trace_add(trace, dest)
+            cur = dest
+            continue
+        if host == "vplink.in" or host.endswith(".vplink.in"):
+            dest = _vplink_handoff_destination(cur, opts, session, trace)
+            if not dest:
+                return {"failed": True, "error": f"gate-site vplink alias failed at {cur}", "trace": trace}
+            if CATBOX_RE.match(dest) or AD_INVITE_RE.match(dest):
+                debug("gate-site chain refused an ad/placeholder destination:", dest[:100])
+                return {
+                    "failed": True,
+                    "error": f"gate-site chain refused an ad/placeholder destination: {dest}",
+                    "trace": trace,
+                }
+            _gate_site_trace_add(trace, dest)
+            cur = dest
+            continue
+        return {
+            "failed": True,
+            "error": f"gate-site hop ended at unexpected destination: {cur}",
+            "trace": trace,
+        }
+    return {"failed": True, "error": "gate-site hop loop limit", "trace": trace}
 
 
 # ---------------------------------------------------------------------------
@@ -4085,6 +4345,24 @@ def _resolve_vplink_impl(input_url: str, options: dict | None = None) -> dict:
 
     if not (options or {}).get("keep_jar"):
         clear_jar()
+
+    gate_site = _try_gate_site(start, opts)
+    if gate_site is not None:
+        if gate_site.get("failed"):
+            return {
+                "ok": False,
+                "url": None,
+                "steps": len(gate_site.get("trace", [])),
+                "trace": gate_site.get("trace", []),
+                "error": gate_site["error"],
+            }
+        return {
+            "ok": True,
+            "url": gate_site["url"],
+            "via": gate_site["via"],
+            "steps": gate_site["steps"],
+            "trace": gate_site["trace"],
+        }
 
     onrender = _try_onrender(start, opts)
     if onrender:

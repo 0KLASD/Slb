@@ -68,6 +68,33 @@ For these links the only working path is to open the `/s/<id>` URL in a normal
 browser and complete the shortener yourself; resolving it and opening the
 extracted `t.me` link is exactly what the bot flags.
 
+### gate-site-*.vercel.app links
+
+`https://gate-site-xi.vercel.app/access/<token>` is a two-stage verification
+page backed by an onrender API (default
+`https://proliliy123.onrender.com`; the page's `BOTS` map / `?b=pt` can select
+an alternate bot host):
+
+```
+GET  /access/<token>                         Secure Access page
+GET  <api>/gate/hop/<token>                  {"ok":true,"short":"https://arolinks.com/<code>"}
+GET  https://arolinks.com/<code>             Opening Link gate + firstp payload
+GET  https://arolinks.com/<code> (Referer gate)  firstp decodes to /verify/<token>
+GET  https://gate-site-xi.vercel.app/verify/<token>
+GET  <api>/gate/start/<token>                {"ok":true,"nonce":"...","wait":3}
+POST <api>/gate/done/<token>  (text/plain)   {"nonce":"..."}
+                                             → {"ok":true,"url":"https://t.me/..."}
+```
+
+Both resolvers read the gate page to discover the API host, call `/gate/hop`,
+resolve the returned safelink alias through the shared `firstp` decoder (using
+the same edge-rotation fallback as LinkForge), then start the verify countdown,
+wait the server-provided `wait` time and POST the nonce to `/gate/done`. A
+`/verify/<token>` URL works directly too. API rejections (for example an expired
+token), missing nonces, and intermediate/Catbox/ad destinations are reported as
+failures with the hop trace; `via` is `gate-site` and the final Telegram
+`start` payload is included in JSON output.
+
 ### leourl.com links
 
 `https://leourl.com/<code>` shows desktop browsers a "phones only" page, but
