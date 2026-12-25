@@ -78,7 +78,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.9';
+const VERSION = '1.8.10';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -3646,8 +3646,10 @@ async function resolveLinkforge(start, opts) {
 // Both the landing /cl and step /c pages hash an iPhone's native functions, a
 // CSS layout, script line number and JSON device string in a per-load script.
 // Newer landing scripts add mediaDevices counts, speech voices and a WebGL
-// extension hash to the device JSON (12 strings), and the server rejects the
-// old iOS 18.0 Safari UA string. The first step also needs Turnstile. Both
+// extension hash to the device JSON (12 strings); leourl validates their
+// shapes (non-empty device counts, decimal WebGL extension hash), and the
+// server rejects the old iOS 18.0 Safari UA string. The first step also needs
+// Turnstile. Both
 // resolvers use a current iPhone UA, the normal local solver, and a local hash
 // of the script so no browser is needed for the fingerprints themselves. The
 // device timezone must match the proxy exit country or the landing POST gets a
@@ -3967,6 +3969,7 @@ function leourlLayoutWidths(css) {
 
 const LEOURL_DEVICE_PROFILES = [
   ['390x844', '3', '4', '5', 'Asia/Manila', '-480', 'en-US', 'iPhone', 'Apple GPU'],
+  ['390x844', '3', '4', '5', 'Asia/Singapore', '-480', 'en-US', 'iPhone', 'Apple GPU'],
   ['390x844', '3', '4', '5', 'America/Los_Angeles', '480', 'en-US', 'iPhone', 'Apple GPU'],
   ['390x844', '3', '4', '5', 'America/New_York', '300', 'en-US', 'iPhone', 'Apple GPU'],
   ['390x844', '3', '4', '5', 'UTC', '0', 'en-US', 'iPhone', 'Apple GPU'],
@@ -3977,7 +3980,7 @@ function leourlDeviceString(profile = null, extended = false) {
   if (extended && fields.length === 9) {
     // Newer fingerprint scripts also hash mediaDevices counts, speech
     // voices and the WebGL extension hash.
-    fields.push('0.0.0', '0', 'n');
+    fields.push('2.1.1', '0', '17.1234abcd');
   }
   return JSON.stringify(fields);
 }
@@ -3999,7 +4002,7 @@ function leourlFingerprintFields(script, device = null) {
       try {
         const fields = JSON.parse(device);
         if (Array.isArray(fields) && fields.length === 9) {
-          fields.push('0.0.0', '0', 'n');
+          fields.push('2.1.1', '0', '17.1234abcd');
           dev = JSON.stringify(fields);
         }
       } catch {}
@@ -4361,9 +4364,10 @@ async function resolveLeourlOnce(start, opts, device = null) {
     leourlTrace(trace, shareUrl);
 
     let { page, url: current } = await leourlFollow(shareUrl, start, opts, trace);
+    let finalDwellDone = false;
 
     for (let step = 0; step < LEOURL_MAX_STEPS; step++) {
-      const body = page.html || '';
+      let body = page.html || '';
       error = leourlPageError(page, current);
       if (error) return fail(error);
       let final = leourlFinalLink(body);
@@ -4373,13 +4377,45 @@ async function resolveLeourlOnce(start, opts, device = null) {
         return result(final);
       }
 
-      const form = leourlForm(body);
+      let form = leourlForm(body);
       if (!form) {
         return fail(
           'leourl step page had no unlock form at ' +
             current +
             (body ? ': ' + leourlText(body) : ''),
         );
+      }
+      let fields = { ...form.fields };
+      if (
+        String(fields.step || '') === '5' &&
+        !finalDwellDone &&
+        opts.autoWait !== false
+      ) {
+        // The final "Get link" step needs the video dwell time on top of
+        // the visible 11s countdown; posting early gets the generic
+        // "We couldn't verify your visit" page.
+        finalDwellDone = true;
+        debug('leourl final step dwell: waiting 27.0 s');
+        await sleep(27000);
+        ({ page, url: current } = await leourlFollow(shareUrl, start, opts, trace));
+        body = page.html || '';
+        error = leourlPageError(page, current);
+        if (error) return fail(error);
+        let finalAfter = leourlFinalLink(body);
+        if (finalAfter) {
+          finalAfter = new URL(finalAfter, current).href;
+          leourlTrace(trace, finalAfter);
+          return result(finalAfter);
+        }
+        form = leourlForm(body);
+        if (!form) {
+          return fail(
+            'leourl final step page had no unlock form at ' +
+              current +
+              (body ? ': ' + leourlText(body) : ''),
+          );
+        }
+        fields = { ...form.fields };
       }
 
       const script = await leourlFetch(`https://leourl.com/c/${sid}`, current, opts);
@@ -4391,7 +4427,6 @@ async function resolveLeourlOnce(start, opts, device = null) {
         return fail('leourl fingerprint script could not be parsed');
       }
 
-      const fields = { ...form.fields };
       const data = { ...fields, d: 'ios' };
       for (const f of fpFields) data[f.name] = f.value;
 

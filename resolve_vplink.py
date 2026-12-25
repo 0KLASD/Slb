@@ -98,7 +98,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.9"
+VERSION = "1.8.10"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -1612,7 +1612,8 @@ def _is_linkforge_url(url: str) -> bool:
 # Both the landing /cl script and the step /c script fingerprint an iPhone
 # with a per-load script; each injects the hash and the JSON device string it
 # hashes. Newer landing scripts add mediaDevices counts, speech voices and a
-# WebGL extension hash to the device JSON (12 strings). The first step also
+# WebGL extension hash to the device JSON (12 strings); leourl validates their
+# shapes (non-empty device counts, decimal WebGL extension hash). The first step also
 # needs a Turnstile token. We use a current iPhone UA for every request, solve
 # Turnstile with the normal local solver, and compute the scripts' device
 # hashes locally. Direct datacenter IPs are rejected with "Bot detected"; the
@@ -1915,6 +1916,7 @@ def _leourl_layout_widths(css: list[str]) -> str | None:
 
 LEOURL_DEVICE_PROFILES = (
     ["390x844", "3", "4", "5", "Asia/Manila", "-480", "en-US", "iPhone", "Apple GPU"],
+    ["390x844", "3", "4", "5", "Asia/Singapore", "-480", "en-US", "iPhone", "Apple GPU"],
     ["390x844", "3", "4", "5", "America/Los_Angeles", "480", "en-US", "iPhone", "Apple GPU"],
     ["390x844", "3", "4", "5", "America/New_York", "300", "en-US", "iPhone", "Apple GPU"],
     ["390x844", "3", "4", "5", "UTC", "0", "en-US", "iPhone", "Apple GPU"],
@@ -1929,7 +1931,7 @@ def _leourl_device_string(profile=None, extended: bool = False) -> str:
     if extended and len(fields) == 9:
         # Newer fingerprint scripts also hash mediaDevices counts, speech
         # voices and the WebGL extension hash.
-        fields.extend(["0.0.0", "0", "n"])
+        fields.extend(["2.1.1", "0", "17.1234abcd"])
     return _json.dumps(fields, separators=(",", ":"))
 
 
@@ -1952,7 +1954,7 @@ def _leourl_fingerprint_fields(script: str, device: str | None = None):
 
             fields = _json.loads(device)
             if isinstance(fields, list) and len(fields) == 9:
-                fields.extend(["0.0.0", "0", "n"])
+                fields.extend(["2.1.1", "0", "17.1234abcd"])
                 device = _json.dumps(fields, separators=(",", ":"))
         except Exception:
             pass
@@ -2341,6 +2343,7 @@ def _resolve_leourl_once(start: str, opts: dict, device: str | None = None) -> d
         _leourl_trace(trace, share_url)
 
         page, current = _leourl_follow(session, share_url, start, opts, trace)
+        final_dwell_done = False
 
         for _ in range(LEOURL_MAX_STEPS):
             body = page.text or ""
@@ -2360,6 +2363,36 @@ def _resolve_leourl_once(start: str, opts: dict, device: str | None = None) -> d
                     + current
                     + (": " + _leourl_text(body) if body else "")
                 )
+            fields = dict(form["fields"])
+            if (
+                str(fields.get("step", "")) == "5"
+                and not final_dwell_done
+                and opts.get("auto_wait", True)
+            ):
+                # The final "Get link" step needs the video dwell time on
+                # top of the visible 11s countdown; posting early gets the
+                # generic "We couldn't verify your visit" page.
+                final_dwell_done = True
+                debug("leourl final step dwell: waiting 27.0 s")
+                time.sleep(27.0)
+                page, current = _leourl_follow(session, share_url, start, opts, trace)
+                body = page.text or ""
+                error = _leourl_page_error(page, current)
+                if error:
+                    return fail(error)
+                final = _leourl_final_link(body)
+                if final:
+                    final = urljoin(current, final)
+                    _leourl_trace(trace, final)
+                    return result(final)
+                form = _leourl_form(body)
+                if not form:
+                    return fail(
+                        "leourl final step page had no unlock form at "
+                        + current
+                        + (": " + _leourl_text(body) if body else "")
+                    )
+                fields = dict(form["fields"])
 
             script = _leourl_request(
                 session,
@@ -2376,7 +2409,6 @@ def _resolve_leourl_once(start: str, opts: dict, device: str | None = None) -> d
             if not fp_fields:
                 return fail("leourl fingerprint script could not be parsed")
 
-            fields = dict(form["fields"])
             data = dict(fields)
             data["d"] = "ios"
             for name, value in fp_fields:

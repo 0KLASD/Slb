@@ -152,24 +152,35 @@ native function, a deliberate null-dereference error message,
 script's own line number, iPhone flags (`maxTouchPoints`, `userAgentData`,
 `webdriver`) and a JSON device profile. Newer landing scripts add
 `mediaDevices.enumerateDevices()` counts, the `speechSynthesis` voice count and
-a WebGL extension-list hash, making the device JSON 12 strings. The scripts can
-be obfuscated with pipes, commas or semicolons between fields. Each script
-appends two hidden inputs to the form: the hash and the device JSON it was
-computed over. The resolvers decode the per-load string table and recompute
-both fields locally, so no WebKit process is needed. The first step's Turnstile
+a WebGL extension-list hash, making the device JSON 12 strings. leourl now
+validates the shape of those extra fields too: the media-device counts may not
+be all zero and the WebGL extension hash must look like `<count>.<hex>` (the
+old `0.0.0` / `n` placeholders are rejected with the VPN page). The resolvers
+use non-zero `2.1.1` device counts and a decimal WebGL hash in the extended
+profile. The scripts can be obfuscated with pipes, commas or semicolons between
+fields. Each script appends two hidden inputs to the form: the hash and the
+device JSON it was computed over. The resolvers decode the per-load string
+table and recompute both fields locally, so no WebKit process is needed. The
+first step's Turnstile
 is solved by the same local warm-browser solver (or the resolvr API fallback)
 used for LinkForge.
 
 `leourl` compares the submitted device timezone with the proxy exit IP and
 rejects mismatches with its landing verification page (`We couldn't verify your
 visit` / `Turn off VPN. Try again`, previously `Turn off your VPN or proxy`).
-The default device profile uses `Asia/Manila` (the built-in edge proxy exits in
-the Philippines); if a VPN/proxy block is seen, the resolver tries
-`America/Los_Angeles`, `America/New_York` and `UTC` profiles in turn.
+The default device profile uses `Asia/Manila` (the built-in edge proxy exits
+rotate between the Philippines and Singapore, both UTC+8); if a VPN/proxy block
+is seen, the resolver tries `Asia/Singapore`, `America/Los_Angeles`,
+`America/New_York` and `UTC` profiles in turn.
 
 The page's countdowns are real and enforced server-side — posting early is
-bounced with `?e=wait` — so a successful unlock takes roughly 50–90 seconds.
-The resolver waits only the remaining time measured from the signed `ps`
+bounced with `?e=wait` — and the final step 5 ("Get link") also requires the
+short video dwell time on top of the visible 11-second countdown. Posting step
+5 early returns the generic `We couldn't verify your visit` page, so the
+resolvers wait 27 seconds after reaching step 5, refresh the step page (which
+now shows remaining `w=0`) and then submit it with a fresh fingerprint. A
+successful unlock therefore takes roughly 70–120 seconds. For the earlier steps
+the resolver waits only the remaining time measured from the signed `ps`
 timestamp, not a fresh countdown from page arrival. Direct datacenter IPs get
 `Bot detected`; the built-in edge proxy is required. If a proxy exit is flagged
 mid-flow the resolver switches to the sibling `edge-1`, `edge-7` and `edge-4`
