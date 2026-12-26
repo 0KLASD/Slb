@@ -78,7 +78,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.12';
+const VERSION = '1.8.13';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -1238,6 +1238,190 @@ async function resolveGateSite(start, opts) {
     };
   }
   return { failed: true, error: 'gate-site hop loop limit', trace };
+}
+
+// ---------------------------------------------------------------------------
+// bypasser.culturedalliance.workers.dev math gate -> vplink -> completion
+// ---------------------------------------------------------------------------
+
+const BYPASSER_HOST = 'bypasser.culturedalliance.workers.dev';
+
+function isBypasserUrl(url) {
+  try {
+    const u = new URL(url);
+    if (u.hostname.toLowerCase() !== BYPASSER_HOST) return false;
+    return /^\/(?:g|c)\/[^/]+\/?$/.test(u.pathname || '');
+  } catch {
+    return false;
+  }
+}
+
+function bypasserCompletion(url) {
+  try {
+    const u = new URL(url);
+    if (u.hostname.toLowerCase() !== BYPASSER_HOST) return null;
+    const m = /^\/c\/(.+?)\/?$/.exec(u.pathname || '');
+    if (!m) return null;
+    const part = m[1].split('.')[0];
+    const padded = part + '='.repeat((4 - (part.length % 4)) % 4);
+    const raw = Buffer.from(
+      padded.replace(/-/g, '+').replace(/_/g, '/'),
+      'base64',
+    ).toString('utf8');
+    const data = JSON.parse(raw);
+    const dest = data && typeof data.d === 'string' ? data.d : null;
+    if (
+      dest &&
+      /^https?:\/\/(?:t|telegram)\.me\//i.test(dest) &&
+      !AD_INVITE_RE.test(dest) &&
+      !/^https?:\/\/files\.catbox\.moe\//i.test(dest)
+    ) {
+      return dest;
+    }
+  } catch {}
+  return null;
+}
+
+function bypasserMathAnswer(html, ct) {
+  if (ct) {
+    try {
+      const part = ct.split('.')[0];
+      const padded = part + '='.repeat((4 - (part.length % 4)) % 4);
+      const raw = Buffer.from(
+        padded.replace(/-/g, '+').replace(/_/g, '/'),
+        'base64',
+      ).toString('utf8');
+      const data = JSON.parse(raw);
+      const ans = data && data.ans;
+      if (typeof ans === 'number' && Number.isInteger(ans)) return String(ans);
+      if (typeof ans === 'string' && /^-?\d+$/.test(ans.trim())) return ans.trim();
+    } catch {}
+  }
+  const m = (html || '').match(
+    /class=["'][^"']*\bmath-q\b[^"']*["'][^>]*>([\s\S]*?)</i,
+  );
+  if (!m) return null;
+  const q = decodeEntities(m[1].replace(/<[^>]+>/g, ' '));
+  const mm = /(-?\d+)\s*([+\-*x×÷/])\s*(-?\d+)/.exec(q);
+  if (!mm) return null;
+  const a = parseInt(mm[1], 10);
+  const b = parseInt(mm[3], 10);
+  const op = mm[2];
+  let val;
+  if (op === '+') val = a + b;
+  else if (op === '-') val = a - b;
+  else if (op === '*' || op === 'x' || op === '×') val = a * b;
+  else {
+    if (b === 0) return null;
+    val = a / b;
+    if (Number.isInteger(val)) val = val;
+  }
+  return String(val);
+}
+
+async function resolveBypasser(start, opts) {
+  if (!isBypasserUrl(start)) return null;
+  const trace = [{ hop: 1, url: start }];
+  let u;
+  try {
+    u = new URL(start);
+  } catch {
+    return { failed: true, error: 'bypasser invalid URL', trace };
+  }
+  if (/^\/c\//.test(u.pathname || '')) {
+    const comp = bypasserCompletion(start);
+    if (!comp) {
+      return {
+        failed: true,
+        error: 'bypasser completion payload was invalid or expired',
+        trace,
+      };
+    }
+    gateSiteAddTrace(trace, comp);
+    return { url: comp, via: 'bypasser', steps: trace.length, trace };
+  }
+
+  let page;
+  try {
+    page = await fetchPage(start, '', opts);
+  } catch (e) {
+    return { failed: true, error: `bypasser gate fetch failed: ${e.message}`, trace };
+  }
+  if (page.kind !== 'html' || page.status !== 200) {
+    return {
+      failed: true,
+      error: `bypasser gate HTTP ${page.status || 0}`,
+      trace,
+    };
+  }
+  const html = page.html || '';
+  let ct = formValue(html, 'ct');
+  if (ct) ct = decodeEntities(ct);
+  if (!ct) {
+    return { failed: true, error: 'bypasser gate had no verification token', trace };
+  }
+  const answer = bypasserMathAnswer(html, ct);
+  if (answer === null) {
+    return { failed: true, error: 'bypasser math gate could not be solved', trace };
+  }
+  const fm = /<form\b[^>]*action=["']([^"']+)["']/i.exec(html);
+  const segments = (u.pathname || '').replace(/^\/+|\/+$/g, '').split('/');
+  const code = segments[segments.length - 1] || '';
+  const action = fm ? decodeEntities(fm[1]) : `/g/${code}/verify`;
+  const verifyUrl = new URL(action, start).href;
+  gateSiteAddTrace(trace, verifyUrl);
+  let post;
+  try {
+    post = await postForm(verifyUrl, { ct, answer }, opts, start);
+  } catch (e) {
+    return { failed: true, error: `bypasser verify failed: ${e.message}`, trace };
+  }
+  if (post.kind !== 'redirect' || !post.url) {
+    return {
+      failed: true,
+      error: `bypasser verification rejected (HTTP ${post.status || 0})`,
+      trace,
+    };
+  }
+  const nxt = post.url;
+  gateSiteAddTrace(trace, nxt);
+  if (isTelegramUrl(nxt)) {
+    return { url: nxt, via: 'bypasser', steps: trace.length, trace };
+  }
+  const comp = bypasserCompletion(nxt);
+  if (comp) {
+    gateSiteAddTrace(trace, comp);
+    return { url: comp, via: 'bypasser', steps: trace.length, trace };
+  }
+  if (/^https?:\/\/bypasser\.culturedalliance\.workers\.dev\/g\//i.test(nxt)) {
+    return {
+      failed: true,
+      error: 'bypasser verification looped to another gate',
+      trace,
+    };
+  }
+  const nested = await resolveVplinkImpl(nxt, opts);
+  if (!nested || !nested.ok) {
+    for (const hop of (nested && nested.trace) || []) {
+      gateSiteAddTrace(trace, hop.url || '');
+    }
+    return {
+      failed: true,
+      error: (nested && nested.error) || `bypasser chain failed at ${nxt}`,
+      trace,
+    };
+  }
+  for (const hop of nested.trace || []) {
+    gateSiteAddTrace(trace, hop.url || '');
+  }
+  let final = nested.url || nxt;
+  gateSiteAddTrace(trace, final);
+  const comp2 = bypasserCompletion(final);
+  if (comp2) {
+    final = comp2;
+    gateSiteAddTrace(trace, final);
+  }
+  return { url: final, via: 'bypasser', steps: trace.length, trace };
 }
 
 // ---------------------------------------------------------------------------
@@ -4953,6 +5137,26 @@ async function resolveVplinkImpl(inputUrl, options = {}) {
   const alpha = await resolveAlphaLinks(start, opts);
   if (alpha) return alpha;
 
+  const bypasser = await resolveBypasser(start, opts);
+  if (bypasser) {
+    if (bypasser.failed) {
+      return {
+        ok: false,
+        url: null,
+        steps: (bypasser.trace || []).length,
+        trace: bypasser.trace || [],
+        error: bypasser.error,
+      };
+    }
+    return {
+      ok: true,
+      url: bypasser.url,
+      via: bypasser.via,
+      steps: bypasser.steps,
+      trace: bypasser.trace,
+    };
+  }
+
   const gateSite = await resolveGateSite(start, opts);
   if (gateSite) {
     if (gateSite.failed) {
@@ -5223,6 +5427,17 @@ export async function resolveVplink(inputUrl, options = {}) {
       result.error = followed.error;
       if (followed.trace) result.trace = followed.trace;
       return result;
+    }
+    const oldUrl = result.url || '';
+    const completion = bypasserCompletion(oldUrl);
+    if (completion) {
+      const trace = result.trace || [];
+      gateSiteAddTrace(trace, oldUrl);
+      gateSiteAddTrace(trace, completion);
+      result.url = completion;
+      result.via = 'bypasser';
+      result.trace = trace;
+      result.steps = trace.length;
     }
     result.url = normalizeFinal(result.url);
     try {

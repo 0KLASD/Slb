@@ -98,7 +98,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.12"
+VERSION = "1.8.13"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -992,6 +992,202 @@ def _try_gate_site(start: str, opts: dict):
             "trace": trace,
         }
     return {"failed": True, "error": "gate-site hop loop limit", "trace": trace}
+
+
+# ---------------------------------------------------------------------------
+# bypasser.culturedalliance.workers.dev math gate -> vplink -> completion
+# ---------------------------------------------------------------------------
+
+BYPASSER_HOST = "bypasser.culturedalliance.workers.dev"
+
+
+def _is_bypasser_url(url: str) -> bool:
+    try:
+        u = urlparse(url)
+    except Exception:
+        return False
+    if (u.hostname or "").lower() != BYPASSER_HOST:
+        return False
+    return bool(re.match(r"^/(?:g|c)/[^/]+/?$", u.path or ""))
+
+
+def _bypasser_trace_add(trace: list[dict], url: str) -> None:
+    if url and (not trace or (trace[-1].get("url") or "") != url):
+        trace.append({"hop": len(trace) + 1, "url": url})
+
+
+def _bypasser_completion(url: str):
+    """Decode the signed GateLink completion payload without consuming it."""
+    try:
+        u = urlparse(url or "")
+        if (u.hostname or "").lower() != BYPASSER_HOST:
+            return None
+        m = re.match(r"^/c/(.+?)/?$", u.path or "")
+        if not m:
+            return None
+        payload = m.group(1).split(".", 1)[0]
+        payload += "=" * (-len(payload) % 4)
+        raw = base64.urlsafe_b64decode(payload).decode("utf-8", "ignore")
+        data = json.loads(raw)
+        dest = data.get("d") if isinstance(data, dict) else None
+        if (
+            isinstance(dest, str)
+            and re.match(r"^https?://(?:t|telegram)\.me/", dest, re.I)
+            and not AD_INVITE_RE.match(dest)
+            and not CATBOX_RE.match(dest)
+        ):
+            return dest
+    except Exception:
+        return None
+    return None
+
+
+def _bypasser_math_answer(html: str, ct: str):
+    if ct:
+        try:
+            payload = ct.split(".", 1)[0]
+            payload += "=" * (-len(payload) % 4)
+            data = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8", "ignore"))
+            ans = data.get("ans") if isinstance(data, dict) else None
+            if isinstance(ans, bool):
+                ans = None
+            if isinstance(ans, int):
+                return str(ans)
+            if isinstance(ans, str) and re.fullmatch(r"-?\d+", ans.strip()):
+                return ans.strip()
+        except Exception:
+            pass
+    m = re.search(
+        r'class=["\'][^"\']*\bmath-q\b[^"\']*["\'][^>]*>(.*?)</',
+        html or "",
+        re.S | re.I,
+    )
+    if not m:
+        return None
+    q = html_unescape(re.sub(r"<[^>]+>", " ", m.group(1)))
+    mm = re.search(r"(-?\d+)\s*([+\-*x×÷/])\s*(-?\d+)", q)
+    if not mm:
+        return None
+    a, b = int(mm.group(1)), int(mm.group(3))
+    op = mm.group(2)
+    if op == "+":
+        val = a + b
+    elif op == "-":
+        val = a - b
+    elif op in "*x×":
+        val = a * b
+    else:
+        if b == 0:
+            return None
+        val = a / b
+        if int(val) == val:
+            val = int(val)
+    return str(val)
+
+
+def _resolve_bypasser(start: str, opts: dict):
+    if not _is_bypasser_url(start):
+        return None
+    trace = [{"hop": 1, "url": start}]
+    path = urlparse(start).path or ""
+    if re.match(r"^/c/", path):
+        comp = _bypasser_completion(start)
+        if not comp:
+            return {
+                "failed": True,
+                "error": "bypasser completion payload was invalid or expired",
+                "trace": trace,
+            }
+        _bypasser_trace_add(trace, comp)
+        return {"url": comp, "via": "bypasser", "steps": len(trace), "trace": trace}
+
+    session = requests.Session()
+    try:
+        page = _http_get(start, opts, session=session)
+    except Exception as e:
+        return {
+            "failed": True,
+            "error": f"bypasser gate fetch failed: {e}",
+            "trace": trace,
+        }
+    if page.status_code != 200:
+        return {
+            "failed": True,
+            "error": f"bypasser gate HTTP {page.status_code}",
+            "trace": trace,
+        }
+    html = page.text or ""
+    ct = _form_value(html, "ct")
+    if ct:
+        ct = html_unescape(ct)
+    if not ct:
+        return {
+            "failed": True,
+            "error": "bypasser gate had no verification token",
+            "trace": trace,
+        }
+    answer = _bypasser_math_answer(html, ct)
+    if answer is None:
+        return {
+            "failed": True,
+            "error": "bypasser math gate could not be solved",
+            "trace": trace,
+        }
+    fm = re.search(r"<form\b[^>]*action=[\"']([^\"']+)[\"']", html, re.I)
+    code = path.strip("/").split("/")[-1] if path.strip("/") else ""
+    action = html_unescape(fm.group(1)) if fm else f"/g/{code}/verify"
+    verify_url = urljoin(start, action)
+    _bypasser_trace_add(trace, verify_url)
+    try:
+        post = _http_post(
+            verify_url, {"ct": ct, "answer": answer}, opts,
+            referer=start, session=session,
+        )
+    except Exception as e:
+        return {
+            "failed": True,
+            "error": f"bypasser verify failed: {e}",
+            "trace": trace,
+        }
+    loc = post.headers.get("Location")
+    if post.status_code not in (301, 302, 303, 307, 308) or not loc:
+        return {
+            "failed": True,
+            "error": f"bypasser verification rejected (HTTP {post.status_code})",
+            "trace": trace,
+        }
+    nxt = urljoin(verify_url, loc)
+    _bypasser_trace_add(trace, nxt)
+    if _is_telegram_url(nxt):
+        return {"url": nxt, "via": "bypasser", "steps": len(trace), "trace": trace}
+    comp = _bypasser_completion(nxt)
+    if comp:
+        _bypasser_trace_add(trace, comp)
+        return {"url": comp, "via": "bypasser", "steps": len(trace), "trace": trace}
+    if re.match(r"^https?://bypasser\.culturedalliance\.workers\.dev/g/", nxt, re.I):
+        return {
+            "failed": True,
+            "error": "bypasser verification looped to another gate",
+            "trace": trace,
+        }
+    nested = _resolve_vplink_impl(nxt, {**opts, "keep_jar": True})
+    if not nested.get("ok"):
+        for hop in nested.get("trace") or []:
+            _bypasser_trace_add(trace, hop.get("url") or "")
+        return {
+            "failed": True,
+            "error": nested.get("error") or f"bypasser chain failed at {nxt}",
+            "trace": trace,
+        }
+    for hop in nested.get("trace") or []:
+        _bypasser_trace_add(trace, hop.get("url") or "")
+    final = nested.get("url") or nxt
+    _bypasser_trace_add(trace, final)
+    comp = _bypasser_completion(final)
+    if comp:
+        final = comp
+        _bypasser_trace_add(trace, final)
+    return {"url": final, "via": "bypasser", "steps": len(trace), "trace": trace}
 
 
 # ---------------------------------------------------------------------------
@@ -4866,6 +5062,24 @@ def _resolve_vplink_impl(input_url: str, options: dict | None = None) -> dict:
     if alpha is not None:
         return alpha
 
+    bypasser = _resolve_bypasser(start, opts)
+    if bypasser is not None:
+        if bypasser.get("failed"):
+            return {
+                "ok": False,
+                "url": None,
+                "steps": len(bypasser.get("trace", [])),
+                "trace": bypasser.get("trace", []),
+                "error": bypasser["error"],
+            }
+        return {
+            "ok": True,
+            "url": bypasser["url"],
+            "via": bypasser["via"],
+            "steps": bypasser["steps"],
+            "trace": bypasser["trace"],
+        }
+
     gate_site = _try_gate_site(start, opts)
     if gate_site is not None:
         if gate_site.get("failed"):
@@ -4948,6 +5162,16 @@ def resolve_vplink(input_url: str, options: dict | None = None) -> dict:
                 if followed.get("trace"):
                     result["trace"] = followed["trace"]
                 return result
+        old_url = result.get("url") or ""
+        completion = _bypasser_completion(old_url)
+        if completion:
+            trace = result.get("trace") or []
+            _bypasser_trace_add(trace, old_url)
+            _bypasser_trace_add(trace, completion)
+            result["url"] = completion
+            result["via"] = "bypasser"
+            result["trace"] = trace
+            result["steps"] = len(trace)
         result["url"] = normalize_final(result.get("url") or "")
         start = _telegram_start(result.get("url") or "")
         if start and "start" not in result:

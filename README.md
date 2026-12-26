@@ -97,6 +97,28 @@ token), missing nonces, and intermediate/Catbox/ad destinations are reported as
 failures with the hop trace; `via` is `gate-site` and the final Telegram
 `start` payload is included in JSON output.
 
+### bypasser.culturedalliance.workers.dev links
+
+`https://bypasser.culturedalliance.workers.dev/g/<code>` is a GateLink math
+entry gate backed by a `vplink.in` safelink:
+
+```
+GET  /g/<code>                          math question + signed ct token
+POST /g/<code>/verify  (ct, answer)     302 -> https://vplink.in/<alias>
+GET  https://vplink.in/<alias>          normal VPLINK open page -> firstp
+                                             -> https://.../c/<signed payload>
+                                             payload.d = Telegram deep link
+```
+
+The hidden `ct` payload contains the expected answer, with the displayed math
+question as a fallback. Both resolvers decode the answer, submit the form, and
+run the resulting vplink alias through the normal fast/chain resolver. The
+GateLink `/c/<payload>` completion token is decoded locally (signed JSON with
+the final `d` Telegram URL) rather than redeeming the single-use URL from the
+wrong exit IP, so the returned destination is the Telegram bot deep link and
+never the intermediate completion page. Direct `/c/<payload>` inputs are also
+decoded.
+
 ### alpha-links.in links
 
 `https://alpha-links.in/<code>` is a multi-stage Alpha Links / ARM journey:
