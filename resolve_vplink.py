@@ -98,7 +98,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.13"
+VERSION = "1.8.14"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -1170,13 +1170,17 @@ def _resolve_bypasser(start: str, opts: dict):
             "error": "bypasser verification looped to another gate",
             "trace": trace,
         }
-    nested = _resolve_vplink_impl(nxt, {**opts, "keep_jar": True})
-    if not nested.get("ok"):
-        for hop in nested.get("trace") or []:
+    nested = None
+    for variant in _linkforge_proxy_variants(opts):
+        nested = _resolve_vplink_impl(nxt, {**variant, "keep_jar": True})
+        if nested.get("ok"):
+            break
+    if not nested or not nested.get("ok"):
+        for hop in (nested or {}).get("trace") or []:
             _bypasser_trace_add(trace, hop.get("url") or "")
         return {
             "failed": True,
-            "error": nested.get("error") or f"bypasser chain failed at {nxt}",
+            "error": (nested or {}).get("error") or f"bypasser chain failed at {nxt}",
             "trace": trace,
         }
     for hop in nested.get("trace") or []:
@@ -5128,7 +5132,14 @@ def _resolve_vplink_impl(input_url: str, options: dict | None = None) -> dict:
         return _resolve_linkforge(start, opts)
 
     if opts["fast"]:
-        fast = _try_fast(start, opts)
+        fast = None
+        for vi, variant in enumerate(_linkforge_proxy_variants(opts)):
+            if vi:
+                clear_jar()
+            fast = _try_fast(start, variant)
+            if fast:
+                break
+            debug("fast path missed on proxy variant", vi + 1)
         if fast:
             return {
                 "ok": True,

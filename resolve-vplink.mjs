@@ -78,7 +78,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.13';
+const VERSION = '1.8.14';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -1400,7 +1400,11 @@ async function resolveBypasser(start, opts) {
       trace,
     };
   }
-  const nested = await resolveVplinkImpl(nxt, opts);
+  let nested = null;
+  for (const variant of linkforgeProxyVariants(opts)) {
+    nested = await resolveVplinkImpl(nxt, variant);
+    if (nested && nested.ok) break;
+  }
   if (!nested || !nested.ok) {
     for (const hop of (nested && nested.trace) || []) {
       gateSiteAddTrace(trace, hop.url || '');
@@ -5210,7 +5214,14 @@ async function resolveVplinkImpl(inputUrl, options = {}) {
   }
 
   if (opts.fast !== false) {
-    const fast = await tryFast(start, opts);
+    let fast = null;
+    const variants = linkforgeProxyVariants(opts);
+    for (let vi = 0; vi < variants.length; vi += 1) {
+      if (vi) jar.clear();
+      fast = await tryFast(start, variants[vi]);
+      if (fast) break;
+      debug('fast path missed on proxy variant', vi + 1);
+    }
     if (fast) {
       return { ok: true, url: fast.url, via: fast.via, steps: fast.steps, trace: fast.trace };
     }

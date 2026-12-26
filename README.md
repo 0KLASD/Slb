@@ -28,7 +28,8 @@ Two HTTP requests, typically 2–5 seconds:
 The article, its 30s+ countdown, `learn_more.php`, and the Cloudflare/Turnstile
 protected `/links/go` endpoint are all unnecessary. The article timer is
 client-side ad exposure only; the open page appears immediately after the two
-requests above.
+requests above. If the default edge exit shows `VPN Detected`, the fast path
+retries the sibling bringyour edges with a fresh jar before falling back.
 
 Boundary conditions (tested):
 
