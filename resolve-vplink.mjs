@@ -78,7 +78,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.14';
+const VERSION = '1.8.15';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -1060,47 +1060,61 @@ async function gateSiteVerify(target, opts, trace, api = null) {
   const token = target.token;
   const gateOrigin = target.base;
   const startUrl = `${api}/gate/start/${token}`;
-  gateSiteAddTrace(trace, startUrl);
-  let res = await gateSiteRequestJson(startUrl, opts, { referer: verifyUrl });
-  if (res.error) {
-    return { failed: true, error: `gate-site start failed: ${res.error}`, trace };
-  }
-  let data = res.data;
-  if (!data || typeof data !== 'object' || !data.ok) {
-    const msg = data && typeof data === 'object' ? data.msg : null;
-    return {
-      failed: true,
-      error: `gate-site start rejected: ${msg || `HTTP ${res.status}`}`,
-      trace,
-    };
-  }
-  const nonce = data.nonce;
-  if (typeof nonce !== 'string' || !nonce) {
-    return { failed: true, error: 'gate-site start returned no nonce', trace };
-  }
-  let wait = Number(data.wait ?? 0);
-  if (!Number.isFinite(wait) || wait < 0) wait = 0;
-  if (opts.autoWait !== false) await sleep((Math.max(wait, 0) + 2.0) * 1000);
-
   const doneUrl = `${api}/gate/done/${token}`;
-  gateSiteAddTrace(trace, doneUrl);
-  res = await gateSiteRequestJson(doneUrl, opts, {
-    method: 'POST',
-    body: JSON.stringify({ nonce }),
-    referer: verifyUrl,
-    origin: gateOrigin,
-  });
-  if (res.error) {
-    return { failed: true, error: `gate-site verification failed: ${res.error}`, trace };
-  }
-  data = res.data;
-  if (!data || typeof data !== 'object' || !data.ok) {
-    const msg = data && typeof data === 'object' ? data.msg : null;
-    return {
-      failed: true,
-      error: `gate-site verification rejected: ${msg || `HTTP ${res.status}`}`,
-      trace,
-    };
+  gateSiteAddTrace(trace, startUrl);
+  let res = null;
+  let data = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    res = await gateSiteRequestJson(startUrl, opts, { referer: verifyUrl });
+    if (res.error) {
+      return { failed: true, error: `gate-site start failed: ${res.error}`, trace };
+    }
+    data = res.data;
+    if (!data || typeof data !== 'object' || !data.ok) {
+      const msg = data && typeof data === 'object' ? data.msg : null;
+      return {
+        failed: true,
+        error: `gate-site start rejected: ${msg || `HTTP ${res.status}`}`,
+        trace,
+      };
+    }
+    const nonce = data.nonce;
+    if (typeof nonce !== 'string' || !nonce) {
+      return { failed: true, error: 'gate-site start returned no nonce', trace };
+    }
+    let wait = Number(data.wait ?? 0);
+    if (!Number.isFinite(wait) || wait < 0) wait = 0;
+    if (opts.autoWait !== false) {
+      await sleep((Math.max(wait, 0) + 2.0 + attempt * 2.0) * 1000);
+    }
+    gateSiteAddTrace(trace, doneUrl);
+    res = await gateSiteRequestJson(doneUrl, opts, {
+      method: 'POST',
+      body: JSON.stringify({ nonce }),
+      referer: verifyUrl,
+      origin: gateOrigin,
+    });
+    if (res.error) {
+      return { failed: true, error: `gate-site verification failed: ${res.error}`, trace };
+    }
+    data = res.data;
+    if (!data || typeof data !== 'object' || !data.ok) {
+      const msg = data && typeof data === 'object' ? data.msg : null;
+      if (
+        attempt === 0 &&
+        typeof msg === 'string' &&
+        msg.toLowerCase().includes('too fast')
+      ) {
+        debug('gate-site countdown too fast; retrying with fresh nonce');
+        continue;
+      }
+      return {
+        failed: true,
+        error: `gate-site verification rejected: ${msg || `HTTP ${res.status}`}`,
+        trace,
+      };
+    }
+    break;
   }
   const final = data.url;
   if (typeof final !== 'string' || !/^https?:\/\//i.test(final)) {
@@ -1661,7 +1675,7 @@ function alphaFinalError(final) {
   return null;
 }
 
-async function resolveAlphaLinks(start, opts) {
+async function resolveAlphaLinksOnce(start, opts) {
   if (!isAlphaLinksUrl(start)) return null;
   jar.clear();
   const trace = [{ hop: 1, url: start }];
@@ -1738,11 +1752,11 @@ async function resolveAlphaLinks(start, opts) {
     const now = Date.now() / 1000;
     const nb = Number(tok.not_before || 0);
     if (Number.isFinite(nb) && nb > now && nb - now < 120) {
-      waitMs = (nb - now + 0.8) * 1000;
+      waitMs = (nb - now + 2.0) * 1000;
     } else if (form.waitRunning === '1') {
       const remaining = Number(form.wait || 0);
       if (Number.isFinite(remaining) && remaining > 0) {
-        waitMs = (remaining + 0.8) * 1000;
+        waitMs = (remaining + 2.0) * 1000;
       }
     }
     if (opts.autoWait !== false && waitMs > 0) {
@@ -1848,7 +1862,7 @@ async function resolveAlphaLinks(start, opts) {
       continue;
     }
     if (opts.autoWait !== false && go.timer > 0) {
-      await sleep((go.timer + 0.7) * 1000);
+      await sleep((go.timer + 1.5) * 1000);
     }
     const parsedFinal = new URL(finalAlphaUrl);
     const origin = `${parsedFinal.protocol}//${parsedFinal.host}`;
@@ -1917,6 +1931,24 @@ async function resolveAlphaLinks(start, opts) {
     debug('alpha-links final rejected on', variant.proxy || 'direct', lastReject);
   }
   return fail(`alpha-links verification rejected the visit: ${lastReject}`);
+}
+
+async function resolveAlphaLinks(start, opts) {
+  if (!isAlphaLinksUrl(start)) return null;
+  const res = await resolveAlphaLinksOnce(start, opts);
+  if (res && res.ok) return res;
+  const err = (res && res.error) || '';
+  if (
+    /step rejected|verification rejected|step redirect failed|request failed|no ARM step form/i.test(
+      err,
+    )
+  ) {
+    debug('alpha-links retrying after transient failure:', err.slice(0, 140));
+    await sleep(1000);
+    const retry = await resolveAlphaLinksOnce(start, opts);
+    if (retry) return retry;
+  }
+  return res;
 }
 
 // ---------------------------------------------------------------------------
@@ -3579,6 +3611,10 @@ function tryVplinkGate(token, opts, trace) {
     '--proxy', proxy,
     '--timeout', String(Number(opts.timeoutMs || 20000) / 1000),
   ];
+  if (opts.resolvr !== false) {
+    const key = opts.resolvrKey || process.env.RESOLVR_API_KEY || DEFAULT_RESOLVR_KEY;
+    if (key) args.push('--resolvr', '--resolvr-key', key);
+  }
   if (process.env.VP_DEBUG) args.push('--debug');
   let res;
   try {

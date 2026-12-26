@@ -98,7 +98,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.14"
+VERSION = "1.8.15"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -836,49 +836,55 @@ def _gate_site_verify(target: dict, opts: dict, session, trace: list[dict], api:
     token = target["token"]
     gate_origin = target["base"]
     start_url = f"{api}/gate/start/{token}"
-    _gate_site_trace_add(trace, start_url)
-    data, status, err = _gate_site_request_json(start_url, opts, session, referer=verify_url)
-    if err:
-        return {"failed": True, "error": f"gate-site start failed: {err}", "trace": trace}
-    if not isinstance(data, dict) or not data.get("ok"):
-        msg = data.get("msg") if isinstance(data, dict) else None
-        return {
-            "failed": True,
-            "error": f"gate-site start rejected: {msg or f'HTTP {status}'}",
-            "trace": trace,
-        }
-    nonce = data.get("nonce")
-    if not isinstance(nonce, str) or not nonce:
-        return {"failed": True, "error": "gate-site start returned no nonce", "trace": trace}
-    try:
-        wait = float(data.get("wait", 0))
-    except Exception:
-        wait = 0.0
-    if wait < 0:
-        wait = 0.0
-    if opts.get("auto_wait", True):
-        time.sleep(max(wait, 0.0) + 2.0)
-
     done_url = f"{api}/gate/done/{token}"
-    _gate_site_trace_add(trace, done_url)
-    data, status, err = _gate_site_request_json(
-        done_url,
-        opts,
-        session,
-        method="POST",
-        body=json.dumps({"nonce": nonce}),
-        referer=verify_url,
-        origin=gate_origin,
-    )
-    if err:
-        return {"failed": True, "error": f"gate-site verification failed: {err}", "trace": trace}
-    if not isinstance(data, dict) or not data.get("ok"):
-        msg = data.get("msg") if isinstance(data, dict) else None
-        return {
-            "failed": True,
-            "error": f"gate-site verification rejected: {msg or f'HTTP {status}'}",
-            "trace": trace,
-        }
+    _gate_site_trace_add(trace, start_url)
+    data = None
+    status = 0
+    for attempt in range(2):
+        data, status, err = _gate_site_request_json(start_url, opts, session, referer=verify_url)
+        if err:
+            return {"failed": True, "error": f"gate-site start failed: {err}", "trace": trace}
+        if not isinstance(data, dict) or not data.get("ok"):
+            msg = data.get("msg") if isinstance(data, dict) else None
+            return {
+                "failed": True,
+                "error": f"gate-site start rejected: {msg or f'HTTP {status}'}",
+                "trace": trace,
+            }
+        nonce = data.get("nonce")
+        if not isinstance(nonce, str) or not nonce:
+            return {"failed": True, "error": "gate-site start returned no nonce", "trace": trace}
+        try:
+            wait = float(data.get("wait", 0))
+        except Exception:
+            wait = 0.0
+        if wait < 0:
+            wait = 0.0
+        if opts.get("auto_wait", True):
+            time.sleep(max(wait, 0.0) + 2.0 + attempt * 2.0)
+        _gate_site_trace_add(trace, done_url)
+        data, status, err = _gate_site_request_json(
+            done_url,
+            opts,
+            session,
+            method="POST",
+            body=json.dumps({"nonce": nonce}),
+            referer=verify_url,
+            origin=gate_origin,
+        )
+        if err:
+            return {"failed": True, "error": f"gate-site verification failed: {err}", "trace": trace}
+        if not isinstance(data, dict) or not data.get("ok"):
+            msg = data.get("msg") if isinstance(data, dict) else None
+            if attempt == 0 and isinstance(msg, str) and "too fast" in msg.lower():
+                debug("gate-site countdown too fast; retrying with fresh nonce")
+                continue
+            return {
+                "failed": True,
+                "error": f"gate-site verification rejected: {msg or f'HTTP {status}'}",
+                "trace": trace,
+            }
+        break
     final = data.get("url")
     if not isinstance(final, str) or not re.match(r"^https?://", final, re.I):
         return {
@@ -1387,7 +1393,7 @@ def _alpha_final_error(final: str) -> str | None:
     return None
 
 
-def _resolve_alpha_links(start: str, opts: dict):
+def _resolve_alpha_links_once(start: str, opts: dict):
     if not _is_alpha_links_url(start):
         return None
     trace = [{"hop": 1, "url": start}]
@@ -1450,14 +1456,14 @@ def _resolve_alpha_links(start: str, opts: dict):
         now = time.time()
         nb = tok.get("not_before")
         if isinstance(nb, (int, float)) and 0 < nb - now < 120:
-            wait_s = nb - now + 0.8
+            wait_s = nb - now + 2.0
         elif form.get("wait_running") == "1":
             try:
                 remaining = float(form.get("wait") or 0)
             except Exception:
                 remaining = 0.0
             if remaining > 0:
-                wait_s = remaining + 0.8
+                wait_s = remaining + 2.0
         if opts.get("auto_wait", True) and wait_s > 0:
             debug("alpha-links: waiting", round(wait_s, 1), "s for step", tok.get("stage", _stage))
             time.sleep(wait_s)
@@ -1527,7 +1533,7 @@ def _resolve_alpha_links(start: str, opts: dict):
             last_reject = "final page had no go-link form"
             continue
         if opts.get("auto_wait", True) and go["timer"] > 0:
-            time.sleep(go["timer"] + 0.7)
+            time.sleep(go["timer"] + 1.5)
         origin = f"{urlparse(final_alpha_url).scheme}://{urlparse(final_alpha_url).netloc}"
         headers = _alpha_headers(
             ua, final_alpha_url, accept="application/json",
@@ -1570,6 +1576,27 @@ def _resolve_alpha_links(start: str, opts: dict):
         last_reject = str(msg) + (f" (reason {reason})" if reason is not None else "")
         debug("alpha-links final rejected on", proxy or "direct", last_reject)
     return fail(f"alpha-links verification rejected the visit: {last_reject}")
+
+
+def _resolve_alpha_links(start: str, opts: dict):
+    if not _is_alpha_links_url(start):
+        return None
+    res = _resolve_alpha_links_once(start, opts)
+    if res and res.get("ok"):
+        return res
+    err = (res or {}).get("error", "")
+    if re.search(
+        r"step rejected|verification rejected|step redirect failed|"
+        r"request failed|no ARM step form",
+        err,
+        re.I,
+    ):
+        debug("alpha-links retrying after transient failure:", err[:140])
+        time.sleep(1.0)
+        retry = _resolve_alpha_links_once(start, opts)
+        if retry:
+            return retry
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -4805,12 +4832,19 @@ def _try_vplink_gate(token: str, opts: dict, trace: list[dict]):
     if proxy is None:
         proxy = HARDCODED_PROXY
     try:
+        resolvr_key = ""
+        use_resolvr = False
+        if opts.get("resolvr", True):
+            resolvr_key = _resolvr_key(opts) or ""
+            use_resolvr = bool(resolvr_key)
         res = vplink_gate.resolve_linkforge_token(
             token,
             proxy or "",
             debug=DEBUG,
             debug_fn=(debug if DEBUG else None),
             timeout=float(opts.get("timeout", 20.0)),
+            use_resolvr=use_resolvr,
+            resolvr_key=resolvr_key,
         )
     except Exception as e:
         debug("vplink gate failed:", str(e))

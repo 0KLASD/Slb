@@ -90,7 +90,9 @@ POST <api>/gate/done/<token>  (text/plain)   {"nonce":"..."}
 Both resolvers read the gate page to discover the API host, call `/gate/hop`,
 resolve the returned safelink alias through the shared `firstp` decoder (using
 the same edge-rotation fallback as LinkForge), then start the verify countdown,
-wait the server-provided `wait` time plus a 2s countdown margin and POST the nonce to `/gate/done`. The
+wait the server-provided `wait` time plus a 2s countdown margin (retrying once
+with a fresh nonce and wider margin if the API answers "Too fast") and POST the
+nonce to `/gate/done`. The
 alias can be an `arolinks.com` or `vplink.in` page; the VPLINK walker rotates
 sibling edges and skips exits showing `VPN Detected` or stalling on the opening
 page. A `/verify/<token>` URL works directly too. API rejections (for example an expired
@@ -288,8 +290,10 @@ this flow. It pins every request to one bringyour exit IP and:
    open page;
 2. waits out the alias-session cooldown (~112s, measured from the first alias
    request), refreshes the open page near release for a fresh signed
-   `arolinks_sec_token`, and solves the page's Turnstile action/cData through
-   the local browser over a local CONNECT proxy pinned to the same exit;
+   `arolinks_sec_token`, and solves the page's Turnstile action/cData. With
+   Resolvr enabled (default) this uses the Resolvr API with the same proxy and
+   at most 2 attempts; with `--no-resolvr` it uses the local browser over a
+   local CONNECT proxy pinned to the same exit;
 3. submits the form to `/links/go` with `Content-Type:
    application/x-www-form-urlencoded; charset=UTF-8`, `_csrfToken`,
    `ad_form_data`, `arolinks_sec_token`, and the fresh

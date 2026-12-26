@@ -60,7 +60,9 @@ COOLDOWN_S = 112.0
 FRESH_PAGE_AGE_S = 96.0
 MIN_TOKEN_AGE_S = 11.0
 SOLVER_TIMEOUT_S = 40.0
+SOLVER_ATTEMPTS_RESOLVR = 2
 TOTAL_DEADLINE_S = 360.0
+RESOLVR_ENDPOINT = "https://api.resolvr.com/v1/task"
 
 
 def _log(enabled: bool, debug_fn, *args):
@@ -589,6 +591,68 @@ def parse_gate_page(txt: str):
     }
 
 
+def solve_resolvr(edge: EdgeProxy, origin_url: str, page: dict, key: str,
+                  debug: bool, debug_fn, timeout: float = SOLVER_TIMEOUT_S):
+    """Solve the VPLINK Turnstile widget with the paid Resolvr API."""
+    if not key or requests is None:
+        _log(debug, debug_fn, "resolvr unavailable (missing key or requests)")
+        return None
+    payload = {
+        "type": "cloudflare_turnstile",
+        "url": origin_url,
+        "proxy": edge.url,
+        "params": {
+            "sitekey": page["sitekey"],
+            "data": {
+                "action": page["action"],
+                "cdata": page["cdata"],
+            },
+        },
+    }
+    headers = {"Authorization": f"Bearer {key}"}
+    try:
+        submitted = requests.post(
+            RESOLVR_ENDPOINT, json=payload, headers=headers,
+            timeout=max(15.0, min(timeout, 30.0)),
+        )
+        submitted.raise_for_status()
+        data = submitted.json()
+        task_id = data.get("task_id")
+    except Exception as e:
+        _log(debug, debug_fn, "resolvr submit failed:", str(e)[:160])
+        return None
+    if not task_id:
+        _log(debug, debug_fn, "resolvr returned no task_id:", str(data)[:120])
+        return None
+    _log(debug, debug_fn, "resolvr task", task_id)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            polled = requests.get(
+                f"{RESOLVR_ENDPOINT}/{task_id}", headers=headers,
+                timeout=max(15.0, min(timeout, 30.0)),
+            ).json()
+        except Exception as e:
+            _log(debug, debug_fn, "resolvr poll failed:", str(e)[:120])
+            time.sleep(0.3)
+            continue
+        status = polled.get("status")
+        if status == "completed":
+            token = (polled.get("data") or {}).get("token")
+            if token:
+                _log(debug, debug_fn, "resolvr solved")
+                return {"token": token, "cookies": [], "proxy_ip": ""}
+            _log(debug, debug_fn, "resolvr completed without token")
+            return None
+        if status in ("failed", "error"):
+            _log(debug, debug_fn, "resolvr solve failed:",
+                 str(polled.get("error") or polled.get("message") or "")[:160])
+            return None
+        time.sleep(0.2)
+    _log(debug, debug_fn, "resolvr solve timed out")
+    return None
+
+
 def solve_turnstile(edge: EdgeProxy, origin_url: str, page: dict,
                     debug: bool, debug_fn, timeout: float = SOLVER_TIMEOUT_S):
     try:
@@ -754,11 +818,19 @@ def _gate_walk(cli: PinnedClient, alias_url: str, debug: bool, debug_fn, trace: 
         low = txt.lower()
         if "vpn detected" in low or "just a moment" in low:
             raise GateError("vplink gate blocked on this edge exit")
+        host = urllib.parse.urlparse(cur).hostname or ""
+        # The open page carries an inline ad-click handler that reassigns
+        # window.location.href to an asiafilm article.  Treat the go-link form
+        # as authoritative before scanning page JS for real redirects.
+        if host.endswith(VPLINK_HOST) and "go-link" in txt:
+            parsed = parse_gate_page(txt)
+            if not parsed:
+                raise GateError("vplink gate page has no go-link payload")
+            return parsed, cur, ref or "https://pipefitter.in/studyinsurances/learn_more.php"
         gate = META_RE.search(txt)
         if gate:
             ref, cur = cur, urllib.parse.urljoin(cur, gate.group(1).replace("\\/", "/"))
             continue
-        host = urllib.parse.urlparse(cur).hostname or ""
         if "learn_more.php" in txt and host != VPLINK_HOST:
             cli.jar.cookies = [
                 c for c in cli.jar.cookies
@@ -775,11 +847,6 @@ def _gate_walk(cli: PinnedClient, alias_url: str, debug: bool, debug_fn, trace: 
             )
             ref, cur = cur, nxt
             continue
-        if host.endswith(VPLINK_HOST) and "go-link" in txt:
-            parsed = parse_gate_page(txt)
-            if not parsed:
-                raise GateError("vplink gate page has no go-link payload")
-            return parsed, cur, ref or "https://pipefitter.in/studyinsurances/learn_more.php"
     raise GateError("vplink gate hop limit")
 
 
@@ -795,7 +862,9 @@ def _proxy_variants(proxy_url: str):
 
 
 def resolve_linkforge_token(token: str, proxy_url: str = "", debug: bool = False,
-                            debug_fn=None, timeout: float = 20.0) -> dict:
+                            debug_fn=None, timeout: float = 20.0,
+                            use_resolvr: bool = False,
+                            resolvr_key: str = "") -> dict:
     """Return {ok, url, handled, error, trace} for a freeshare token."""
     trace = []
     if not proxy_url:
@@ -880,7 +949,8 @@ def resolve_linkforge_token(token: str, proxy_url: str = "", debug: bool = False
                     try:
                         result = _resolve_gate_session(
                             cli, loc, debug, debug_fn, attempt_trace,
-                            deadline=deadline,
+                            deadline=deadline, use_resolvr=use_resolvr,
+                            resolvr_key=resolvr_key,
                         )
                         result["handled"] = True
                         result["trace"] = attempt_trace
@@ -917,7 +987,9 @@ def resolve_linkforge_token(token: str, proxy_url: str = "", debug: bool = False
 
 def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_fn,
                           trace: list, depth: int = 0,
-                          deadline: float | None = None) -> dict:
+                          deadline: float | None = None,
+                          use_resolvr: bool = False,
+                          resolvr_key: str = "") -> dict:
     if deadline is not None and time.time() > deadline:
         raise GateError("vplink gate deadline reached")
     edge = cli.proxy
@@ -951,7 +1023,8 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
     final_page = None
     token = None
     solver_cookies = []
-    while attempts < 3:
+    max_attempts = SOLVER_ATTEMPTS_RESOLVR if use_resolvr else 3
+    while attempts < max_attempts:
         # Fetch a fresh open page under the same session; its signed
         # arolinks token is what the worker validates for freshness.
         st, rh, setc, page_txt = cli.request(
@@ -972,9 +1045,15 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
         tok_ts = page["payload"].get("ts") or time.time()
         _log(debug, debug_fn, "fresh token age", round(time.time() - tok_ts, 1),
              "session age", round(time.time() - t_alias, 1))
-        solved = solve_turnstile(
-            edge, open_url, page, debug, debug_fn, timeout=SOLVER_TIMEOUT_S
-        )
+        if use_resolvr:
+            solved = solve_resolvr(
+                edge, open_url, page, resolvr_key, debug, debug_fn,
+                timeout=SOLVER_TIMEOUT_S,
+            )
+        else:
+            solved = solve_turnstile(
+                edge, open_url, page, debug, debug_fn, timeout=SOLVER_TIMEOUT_S
+            )
         attempts += 1
         if solved and solved.get("token"):
             solver_ip = solved.get("proxy_ip") or ""
@@ -1030,7 +1109,7 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
         "dnt": "1",
     }
     st, rh, setc, resp = cli.request(
-        "POST", "https://vplink.in/links/go", headers=headers, body=body
+        "POST", "https://vplink.in/links/go/", headers=headers, body=body
     )
     _log(debug, debug_fn, "links/go", st, (resp or "")[:160])
     if st != 200:
@@ -1100,7 +1179,8 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
         if (fhost == VPLINK_HOST or fhost.endswith("." + VPLINK_HOST)) and depth < 2:
             trace.append(final)
             return _resolve_gate_session(
-                cli, final, debug, debug_fn, trace, depth + 1, deadline=deadline
+                cli, final, debug, debug_fn, trace, depth + 1, deadline=deadline,
+                use_resolvr=use_resolvr, resolvr_key=resolvr_key,
             )
         raise GateError("finish redirected to " + final[:120])
     if fst == 200 and "Almost there" in (fbody or ""):
@@ -1121,7 +1201,8 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
                     trace.append(nxt)
                     return _resolve_gate_session(
                         cli, nxt, debug, debug_fn, trace, depth + 1,
-                        deadline=deadline,
+                        deadline=deadline, use_resolvr=use_resolvr,
+                        resolvr_key=resolvr_key,
                     )
             raise GateError("freeshare recover did not reach Telegram or a vplink alias")
     raise GateError(f"freeshare finish rejected the token (HTTP {fst}, {len(fbody)} bytes)")
@@ -1133,10 +1214,14 @@ def main(argv=None):
     ap.add_argument("--proxy", default="")
     ap.add_argument("--timeout", type=float, default=20.0)
     ap.add_argument("--debug", action="store_true")
+    ap.add_argument("--resolvr", action="store_true",
+                    help="solve the gate Turnstile with Resolvr (2 attempts)")
+    ap.add_argument("--resolvr-key", default="")
     args = ap.parse_args(argv)
     res = resolve_linkforge_token(
         args.token, args.proxy, debug=args.debug or bool(os.environ.get("VP_DEBUG")),
-        debug_fn=None, timeout=args.timeout,
+        debug_fn=None, timeout=args.timeout, use_resolvr=args.resolvr,
+        resolvr_key=args.resolvr_key or os.environ.get("RESOLVR_API_KEY", ""),
     )
     print(json.dumps(res))
     return 0 if res.get("ok") else 1
