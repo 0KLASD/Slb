@@ -98,7 +98,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.11"
+VERSION = "1.8.12"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -856,8 +856,8 @@ def _gate_site_verify(target: dict, opts: dict, session, trace: list[dict], api:
         wait = 0.0
     if wait < 0:
         wait = 0.0
-    if opts.get("auto_wait", True) and wait > 0:
-        time.sleep(wait + 0.5)
+    if opts.get("auto_wait", True):
+        time.sleep(max(wait, 0.0) + 2.0)
 
     done_url = f"{api}/gate/done/{token}"
     _gate_site_trace_add(trace, done_url)

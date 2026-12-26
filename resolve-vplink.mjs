@@ -78,7 +78,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.11';
+const VERSION = '1.8.12';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -1080,7 +1080,7 @@ async function gateSiteVerify(target, opts, trace, api = null) {
   }
   let wait = Number(data.wait ?? 0);
   if (!Number.isFinite(wait) || wait < 0) wait = 0;
-  if (opts.autoWait !== false && wait > 0) await sleep((wait + 0.5) * 1000);
+  if (opts.autoWait !== false) await sleep((Math.max(wait, 0) + 2.0) * 1000);
 
   const doneUrl = `${api}/gate/done/${token}`;
   gateSiteAddTrace(trace, doneUrl);
