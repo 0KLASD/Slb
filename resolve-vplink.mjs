@@ -66,7 +66,7 @@
 // No external dependencies.
 
 import vm from 'node:vm';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -78,7 +78,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.10';
+const VERSION = '1.8.11';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -3377,6 +3377,68 @@ async function resolveLinkforgeApi(start, opts) {
   return { result: null, handoff };
 }
 
+function tryVplinkGate(token, opts, trace) {
+  if (opts.localSolver === false) return null;
+  const proxy = resolveProxy(opts) || '';
+  if (!proxy) return null;
+  const gateScript = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    'vplink_gate.py',
+  );
+  const args = [
+    gateScript,
+    token,
+    '--proxy', proxy,
+    '--timeout', String(Number(opts.timeoutMs || 20000) / 1000),
+  ];
+  if (process.env.VP_DEBUG) args.push('--debug');
+  let res;
+  try {
+    res = spawnSync('python3', args, {
+      encoding: 'utf8',
+      timeout: 420000,
+      maxBuffer: 4 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+  } catch (e) {
+    debug('vplink gate spawn failed:', e.message);
+    return null;
+  }
+  if (res.error || res.status === null && !res.stdout) {
+    if (res.error) debug('vplink gate error:', res.error.message);
+    return null;
+  }
+  let data = null;
+  try {
+    const lines = (res.stdout || '').trim().split(/\r?\n/).filter(Boolean);
+    data = JSON.parse(lines[lines.length - 1] || '{}');
+  } catch (e) {
+    debug('vplink gate returned invalid output:', (res.stdout || '').slice(0, 120));
+    return null;
+  }
+  if (data.ok && data.url) {
+    for (const u of data.trace || []) {
+      trace.push({ hop: trace.length + 1, url: u });
+    }
+    return linkforgeResult(data.url, trace, data.via || 'vplink-gate');
+  }
+  if (data.handled) {
+    for (const u of data.trace || []) {
+      trace.push({ hop: trace.length + 1, url: u });
+    }
+    return {
+      ok: false,
+      url: null,
+      steps: trace.length,
+      trace,
+      error:
+        'vplink gate did not return a per-code destination: ' +
+        String(data.error || 'unknown error'),
+    };
+  }
+  return null;
+}
+
 async function resolveLinkforge(start, opts) {
   jar.clear();
   const trace = [{ hop: 1, url: start }];
@@ -3418,6 +3480,8 @@ async function resolveLinkforge(start, opts) {
   if (handoff && isSafelinkFamily(handoff)) {
     const token = new URL(handoff).searchParams.get('token');
     if (token) {
+      const gateResult = tryVplinkGate(token, opts, trace);
+      if (gateResult) return gateResult;
       let earlyFinal = null;
       for (let vi = 0; vi < proxyVariants.length; vi += 1) {
         const variant = proxyVariants[vi];
@@ -3551,6 +3615,8 @@ async function resolveLinkforge(start, opts) {
   }
 
   if (token) {
+    const gateResult = tryVplinkGate(token, opts, trace);
+    if (gateResult) return gateResult;
     // The safelink host rotates per visit and flag some proxy exits; rotate
     // sibling edges while walking the freeshare/safelink hand-off.
     const baseTrace = trace.slice();

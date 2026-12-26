@@ -98,7 +98,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.10"
+VERSION = "1.8.11"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -4588,6 +4588,55 @@ def _resolve_linkforge_api(start: str, opts: dict):
     return None, handoff
 
 
+def _try_vplink_gate(token: str, opts: dict, trace: list[dict]):
+    """Run the shared VPLINK gate solver for a freeshare token.
+
+    Returns a finished resolver result when the gate answered, None when the
+    token belongs to a legacy flow (or the local solver is disabled).
+    """
+    if not opts.get("local_solver", True):
+        return None
+    try:
+        import vplink_gate
+    except Exception as e:
+        debug("vplink gate module unavailable:", str(e))
+        return None
+    proxy = opts.get("proxy")
+    if proxy is None:
+        proxy = HARDCODED_PROXY
+    try:
+        res = vplink_gate.resolve_linkforge_token(
+            token,
+            proxy or "",
+            debug=DEBUG,
+            debug_fn=(debug if DEBUG else None),
+            timeout=float(opts.get("timeout", 20.0)),
+        )
+    except Exception as e:
+        debug("vplink gate failed:", str(e))
+        return None
+    if not res:
+        return None
+    if res.get("ok") and res.get("url"):
+        for u in res.get("trace") or []:
+            trace.append({"hop": len(trace) + 1, "url": u})
+        return _linkforge_result(
+            res["url"], trace, via=res.get("via", "vplink-gate")
+        )
+    if res.get("handled"):
+        for u in res.get("trace") or []:
+            trace.append({"hop": len(trace) + 1, "url": u})
+        return {
+            "ok": False,
+            "url": None,
+            "steps": len(trace),
+            "trace": trace,
+            "error": "vplink gate did not return a per-code destination: "
+                     + str(res.get("error") or "unknown error"),
+        }
+    return None
+
+
 def _resolve_linkforge(start: str, opts: dict) -> dict:
     trace: list[dict] = [{"hop": 1, "url": start}]
 
@@ -4624,6 +4673,9 @@ def _resolve_linkforge(start: str, opts: dict) -> dict:
     if handoff and _is_safelink_family(handoff):
         token = parse_qs(urlparse(handoff).query).get("token", [None])[0]
         if token:
+            gate_result = _try_vplink_gate(token, opts, trace)
+            if gate_result is not None:
+                return gate_result
             early_final = None
             for vi, variant in enumerate(proxy_variants):
                 early_trace = list(trace)
@@ -4727,6 +4779,9 @@ def _resolve_linkforge(start: str, opts: dict) -> dict:
             direct = url
 
     if token:
+        gate_result = _try_vplink_gate(token, opts, trace)
+        if gate_result is not None:
+            return gate_result
         # The safelink host rotates per visit and flag some proxy exits; rotate
         # sibling edges while walking the freeshare/safelink hand-off.
         base_trace = list(trace)

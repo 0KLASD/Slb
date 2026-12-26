@@ -242,16 +242,51 @@ url.shortners.workers.dev/<code>     Turnstile "Verify you are human"
 ```
 
 Newer freeshare tokens redirect to `vplink.in/<code>` or an `arolinks.com/<code>`
-safelink alias instead of `remso.xyz`. For arolinks, the first hit is an
-"Opening Link" JS gate; reloading the alias with that gate as `Referer` returns
-the open page whose `firstp` base64 payload wraps the next freeshare `/finish`
-URL. The resolver reads that payload (skipping the `luresult.in` ad article),
-follows the `recover=1` Continue hand-off through the second alias, and accepts
-only a per-code Telegram deep link from the final `/finish` redirect. Catbox
-placeholder redirects, ad-group invites, and intermediate safelink URLs are
-rejected rather than returned as success; if the final `/finish` rejects the
-token (for example the worker currently returns a 403 `Something went wrong`
-page), the resolver reports that failure with the chain trace.
+safelink alias instead of `remso.xyz`. For the arolinks/firstp-only shortcut,
+the first hit is an "Opening Link" JS gate; reloading the alias with that gate
+as `Referer` returns the open page whose `firstp` base64 payload wraps the next
+freeshare `/finish` URL. The resolver reads that payload (skipping the
+`luresult.in` ad article), follows the `recover=1` Continue hand-off through the
+second alias, and accepts only a per-code Telegram deep link from the final
+`/finish` redirect. Catbox placeholder redirects, ad-group invites, and
+intermediate safelink URLs are rejected rather than returned as success; if the
+final `/finish` rejects the token (for example the worker currently returns a
+403 `Something went wrong` page), the resolver reports that failure with the
+chain trace.
+
+Some freeshare links (including `url.shortners.workers.dev/eRvlf2`) require the
+full VPLINK `/links/go` gate, not the `firstp` shortcut: the shortcut only
+returns `/finish`'s "Almost there" recovery page because the alias gate token
+was never activated. Both resolvers call the shared `vplink_gate.py` helper for
+this flow. It pins every request to one bringyour exit IP and:
+
+1. walks the freeshare root rotation (`arolinks` -> reload with `tg_gate_*`
+   cookies cleared -> `vplink.in/<alias>`) and the VPLINK article gate to the
+   open page;
+2. waits out the alias-session cooldown (~112s, measured from the first alias
+   request), refreshes the open page near release for a fresh signed
+   `arolinks_sec_token`, and solves the page's Turnstile action/cData through
+   the local browser over a local CONNECT proxy pinned to the same exit;
+3. submits the form to `/links/go` with `Content-Type:
+   application/x-www-form-urlencoded; charset=UTF-8`, `_csrfToken`,
+   `ad_form_data`, `arolinks_sec_token`, and the fresh
+   `cf-turnstile-response` token;
+4. follows the returned `redirect.php?tok=...` (using the trailing-slash
+   `/redirect.php/` route to avoid Cloudflare's literal-path WAF challenge) to
+   the freeshare `/finish?t=...` hand-off, waits briefly for the finish token
+   to mature, and requests `/finish` with the same pinned exit and freeshare
+   cookies. A final 302 to `telegram.me/<bot>?start=<payload>` is the only
+   success result.
+
+The pinned helper is invoked by both Python (`import vplink_gate`) and Node
+(`tryVplinkGate` spawns `python3 vplink_gate.py`), so CLI and library results
+and traces match. If the token belongs to the legacy arolinks/remso flow (the
+root settles on a non-`vplink.in` destination), the helper returns "not handled"
+and the existing resolver chain runs unchanged. If the gate itself fails after
+being reached, the resolver reports the failure and gate trace instead of
+falling back to the shortcut. Provider exits that return the freeshare root 403
+`This link isn't working` page are skipped while sibling edges/rounds are
+probed; `--proxy ''` and `--no-local-solver` keep the legacy direct flow.
 
 Bringyour exit IPs rotate per edge and host: one edge can be blocked at the
 freeshare root with a 403 `This link isn't working` page while another works,
