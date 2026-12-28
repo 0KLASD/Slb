@@ -98,7 +98,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.16"
+VERSION = "1.8.18"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -1005,6 +1005,8 @@ def _try_gate_site(start: str, opts: dict):
 # ---------------------------------------------------------------------------
 
 BYPASSER_HOST = "bypasser.culturedalliance.workers.dev"
+BYPASSER_COMPLETION_AGE_S = 118.0
+BYPASSER_UNLOCK_MARGIN_S = 2.0
 
 
 def _is_bypasser_url(url: str) -> bool:
@@ -1091,6 +1093,199 @@ def _bypasser_math_answer(html: str, ct: str):
     return str(val)
 
 
+def _bypasser_js_proof(html: str, ct: str):
+    """Compute the FNV-1a 32-bit hex proof the entry page puts in js_proof."""
+    pow_value = None
+    if ct:
+        try:
+            payload = ct.split(".", 1)[0]
+            payload += "=" * (-len(payload) % 4)
+            data = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8", "ignore"))
+            if isinstance(data, dict) and isinstance(data.get("pow"), str):
+                pow_value = data["pow"]
+        except Exception:
+            pow_value = None
+    if pow_value is None:
+        m = re.search(r"""var\s+s\s*=\s*["']([^"']*)["']""", html or "")
+        if m:
+            pow_value = m.group(1)
+    if pow_value is None:
+        return None
+    h = 2166136261
+    encoded = pow_value.encode("utf-16-le")
+    for i in range(0, len(encoded), 2):
+        unit = encoded[i] | (encoded[i + 1] << 8)
+        h ^= unit
+        h = (h * 16777619) & 0xFFFFFFFF
+    return format(h, "x")
+
+
+def _bypasser_completion_token(url: str):
+    try:
+        u = urlparse(url or "")
+        if (u.hostname or "").lower() != BYPASSER_HOST:
+            return None
+        m = re.match(r"^/c/([^/]+)/?$", u.path or "")
+        if not m:
+            return None
+        token = m.group(1)
+        if "." in token:
+            return None
+        return token
+    except Exception:
+        return None
+
+
+def _bypasser_final_error(final: str):
+    if not re.match(r"^https?://", final or "", re.I):
+        return "returned no destination"
+    if CATBOX_RE.match(final) or AD_INVITE_RE.match(final):
+        return f"refused an ad/placeholder destination: {final}"
+    host = (urlparse(final).hostname or "").lower()
+    if (
+        host == BYPASSER_HOST
+        or _is_alpha_links_url(final)
+        or _is_safelink_alias_host(host)
+        or host == FREESHARE_HOST
+        or host == "vplink.in"
+        or host.endswith(".vplink.in")
+        or host == "remso.xyz"
+        or host.endswith(".remso.xyz")
+        or host == LINKFORGE_HOST
+        or _gate_site_target(final)
+    ):
+        return f"returned an intermediate page: {final}"
+    return None
+
+
+def _bypasser_wait_completion(session, opts: dict, post_started: float, ping_url: str):
+    if not opts.get("auto_wait", True):
+        return
+    target = post_started + BYPASSER_COMPLETION_AGE_S
+    while True:
+        remaining = target - time.time()
+        if remaining <= 0:
+            return
+        time.sleep(min(20.0, remaining))
+        if time.time() >= target:
+            return
+        try:
+            _http_get(
+                f"https://{BYPASSER_HOST}/cdn-cgi/trace",
+                opts,
+                referer=ping_url,
+                session=session,
+            )
+        except Exception:
+            pass
+
+
+def _bypasser_redeem_completion(session, opts: dict, comp_url: str,
+                                referer: str, trace: list[dict]):
+    token = _bypasser_completion_token(comp_url)
+    if not token:
+        return None
+    try:
+        page = _http_get(comp_url, opts, referer=referer, session=session)
+    except Exception as e:
+        return {
+            "failed": True,
+            "error": f"bypasser completion fetch failed: {e}",
+            "trace": trace,
+        }
+    loc = page.headers.get("Location")
+    if page.status_code in (301, 302, 303, 307, 308) and loc:
+        dest = urljoin(comp_url, loc)
+        err = _bypasser_final_error(dest)
+        if err:
+            return {"failed": True, "error": f"bypasser unlock {err}", "trace": trace}
+        _bypasser_trace_add(trace, dest)
+        debug("bypasser ->", dest)
+        return {"url": dest, "via": "bypasser", "steps": len(trace), "trace": trace}
+    if page.status_code != 200:
+        return {
+            "failed": True,
+            "error": f"bypasser completion rejected (HTTP {page.status_code})",
+            "trace": trace,
+        }
+    html = page.text or ""
+    nonce_m = re.search(r"""var\s+nonce\s*=\s*["']([^"']+)["']""", html)
+    ut_m = re.search(r"""var\s+ut\s*=\s*["']([^"']+)["']""", html)
+    if not nonce_m or not ut_m:
+        tg = re.search(
+            r"""https?://(?:t|telegram)\.me/[^\s"'<>\\]+""", html, re.I
+        )
+        if tg:
+            dest = tg.group(0)
+            err = _bypasser_final_error(dest)
+            if err:
+                return {"failed": True, "error": f"bypasser unlock {err}", "trace": trace}
+            _bypasser_trace_add(trace, dest)
+            debug("bypasser ->", dest)
+            return {"url": dest, "via": "bypasser", "steps": len(trace), "trace": trace}
+        return {
+            "failed": True,
+            "error": "bypasser completion page had no unlock token",
+            "trace": trace,
+        }
+    nonce = html_unescape(nonce_m.group(1))
+    ut = html_unescape(ut_m.group(1))
+    total_m = re.search(r"var\s+total\s*=\s*(\d+)", html)
+    total = int(total_m.group(1)) if total_m else 5
+    if opts.get("auto_wait", True):
+        time.sleep(max(total, 0) + BYPASSER_UNLOCK_MARGIN_S)
+    unlock_url = comp_url.rstrip("/") + "/unlock"
+    _bypasser_trace_add(trace, unlock_url)
+    headers = {
+        "User-Agent": UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Content-Type": "application/json",
+        "Referer": comp_url,
+        "Origin": f"https://{BYPASSER_HOST}",
+    }
+    try:
+        unlock = session.post(
+            unlock_url,
+            data=json.dumps({"ut": ut}),
+            headers=headers,
+            proxies=_proxy_map(opts),
+            timeout=_timeout(opts),
+            allow_redirects=False,
+        )
+    except Exception as e:
+        return {
+            "failed": True,
+            "error": f"bypasser unlock failed: {e}",
+            "trace": trace,
+        }
+    if unlock.status_code != 200:
+        return {
+            "failed": True,
+            "error": f"bypasser unlock rejected (HTTP {unlock.status_code})",
+            "trace": trace,
+        }
+    try:
+        payload = json.loads(unlock.text or "")
+    except Exception:
+        payload = {}
+    dest = payload.get("destination") if isinstance(payload, dict) else None
+    if not isinstance(dest, str) or not dest:
+        msg = payload.get("msg") if isinstance(payload, dict) else None
+        return {
+            "failed": True,
+            "error": "bypasser unlock returned no destination"
+                     + (f": {msg}" if msg else ""),
+            "trace": trace,
+        }
+    err = _bypasser_final_error(dest)
+    if err:
+        return {"failed": True, "error": f"bypasser unlock {err}", "trace": trace}
+    _bypasser_trace_add(trace, dest)
+    debug("bypasser ->", dest)
+    return {"url": dest, "via": "bypasser", "steps": len(trace), "trace": trace}
+
+
 def _resolve_bypasser(start: str, opts: dict):
     if not _is_bypasser_url(start):
         return None
@@ -1098,16 +1293,34 @@ def _resolve_bypasser(start: str, opts: dict):
     path = urlparse(start).path or ""
     if re.match(r"^/c/", path):
         comp = _bypasser_completion(start)
-        if not comp:
-            return {
+        if comp:
+            err = _bypasser_final_error(comp)
+            if err:
+                return {
+                    "failed": True,
+                    "error": f"bypasser completion {err}",
+                    "trace": trace,
+                }
+            _bypasser_trace_add(trace, comp)
+            return {"url": comp, "via": "bypasser", "steps": len(trace), "trace": trace}
+        if _bypasser_completion_token(start):
+            direct_session = requests.Session()
+            redeemed = _bypasser_redeem_completion(
+                direct_session, opts, start, start, trace
+            )
+            return redeemed or {
                 "failed": True,
                 "error": "bypasser completion payload was invalid or expired",
                 "trace": trace,
             }
-        _bypasser_trace_add(trace, comp)
-        return {"url": comp, "via": "bypasser", "steps": len(trace), "trace": trace}
+        return {
+            "failed": True,
+            "error": "bypasser completion payload was invalid or expired",
+            "trace": trace,
+        }
 
     session = requests.Session()
+    gate_started = time.time()
     try:
         page = _http_get(start, opts, session=session)
     except Exception as e:
@@ -1139,15 +1352,30 @@ def _resolve_bypasser(start: str, opts: dict):
             "error": "bypasser math gate could not be solved",
             "trace": trace,
         }
+    proof = _bypasser_js_proof(html, ct)
+    if proof is None and re.search(r"""name=["']js_proof["']""", html, re.I):
+        return {
+            "failed": True,
+            "error": "bypasser js proof could not be computed",
+            "trace": trace,
+        }
     fm = re.search(r"<form\b[^>]*action=[\"']([^\"']+)[\"']", html, re.I)
     code = path.strip("/").split("/")[-1] if path.strip("/") else ""
     action = html_unescape(fm.group(1)) if fm else f"/g/{code}/verify"
     verify_url = urljoin(start, action)
     _bypasser_trace_add(trace, verify_url)
+    post_data = {"ct": ct}
+    if proof is not None:
+        post_data["js_proof"] = proof
+    post_data["answer"] = answer
+    if opts.get("auto_wait", True):
+        remain = 4.0 - (time.time() - gate_started)
+        if remain > 0:
+            time.sleep(remain)
+    post_started = time.time()
     try:
         post = _http_post(
-            verify_url, {"ct": ct, "answer": answer}, opts,
-            referer=start, session=session,
+            verify_url, post_data, opts, referer=start, session=session,
         )
     except Exception as e:
         return {
@@ -1195,8 +1423,21 @@ def _resolve_bypasser(start: str, opts: dict):
     _bypasser_trace_add(trace, final)
     comp = _bypasser_completion(final)
     if comp:
+        err = _bypasser_final_error(comp)
+        if err:
+            return {
+                "failed": True,
+                "error": f"bypasser completion {err}",
+                "trace": trace,
+            }
         final = comp
         _bypasser_trace_add(trace, final)
+        return {"url": final, "via": "bypasser", "steps": len(trace), "trace": trace}
+    if _bypasser_completion_token(final):
+        _bypasser_wait_completion(session, opts, post_started, nxt)
+        redeemed = _bypasser_redeem_completion(session, opts, final, nxt, trace)
+        if redeemed:
+            return redeemed
     return {"url": final, "via": "bypasser", "steps": len(trace), "trace": trace}
 
 

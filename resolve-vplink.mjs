@@ -78,7 +78,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.16';
+const VERSION = '1.8.18';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -1259,6 +1259,8 @@ async function resolveGateSite(start, opts) {
 // ---------------------------------------------------------------------------
 
 const BYPASSER_HOST = 'bypasser.culturedalliance.workers.dev';
+const BYPASSER_COMPLETION_AGE_MS = 118000;
+const BYPASSER_UNLOCK_MARGIN_MS = 2000;
 
 function isBypasserUrl(url) {
   try {
@@ -1333,6 +1335,293 @@ function bypasserMathAnswer(html, ct) {
   return String(val);
 }
 
+function bypasserJsProof(html, ct) {
+  let powValue = null;
+  if (ct) {
+    try {
+      const part = ct.split('.')[0];
+      const padded = part + '='.repeat((4 - (part.length % 4)) % 4);
+      const raw = Buffer.from(
+        padded.replace(/-/g, '+').replace(/_/g, '/'),
+        'base64',
+      ).toString('utf8');
+      const data = JSON.parse(raw);
+      if (data && typeof data.pow === 'string') powValue = data.pow;
+    } catch {}
+  }
+  if (powValue === null) {
+    const m = /var\s+s\s*=\s*["']([^"']*)["']/.exec(html || '');
+    if (m) powValue = m[1];
+  }
+  if (powValue === null) return null;
+  let h = 2166136261;
+  for (let i = 0; i < powValue.length; i += 1) {
+    h ^= powValue.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16);
+}
+
+function bypasserCompletionToken(url) {
+  try {
+    const u = new URL(url);
+    if (u.hostname.toLowerCase() !== BYPASSER_HOST) return null;
+    const m = /^\/c\/([^/]+)\/?$/.exec(u.pathname || '');
+    if (!m || m[1].includes('.')) return null;
+    return m[1];
+  } catch {
+    return null;
+  }
+}
+
+function bypasserFinalError(final) {
+  if (!/^https?:\/\//i.test(final || '')) return 'returned no destination';
+  if (
+    /^https?:\/\/files\.catbox\.moe\//i.test(final) ||
+    AD_INVITE_RE.test(final)
+  ) {
+    return `refused an ad/placeholder destination: ${final}`;
+  }
+  let host = '';
+  try {
+    host = new URL(final).hostname.toLowerCase();
+  } catch {}
+  if (
+    host === BYPASSER_HOST ||
+    isAlphaLinksUrl(final) ||
+    isSafelinkAliasHost(host) ||
+    host === FREESHARE_HOST ||
+    host === 'vplink.in' ||
+    host.endsWith('.vplink.in') ||
+    host === 'remso.xyz' ||
+    host.endsWith('.remso.xyz') ||
+    host === LINKFORGE_HOST ||
+    parseGateSiteTarget(final)
+  ) {
+    return `returned an intermediate page: ${final}`;
+  }
+  return null;
+}
+
+function createBypasserHttpSession(opts, baseUrl) {
+  const target = new URL(baseUrl);
+  const host = target.hostname;
+  const isHttps = target.protocol === 'https:';
+  const port = Number(target.port || (isHttps ? 443 : 80));
+  const proxy = resolveProxy(opts) || '';
+  const timeoutMs = Number(opts.timeoutMs) || 20000;
+  let agent;
+  if (proxy) {
+    agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    agent.createConnection = (options, callback) => {
+      openProxyTunnel(proxy, host, port, isHttps, timeoutMs)
+        .then((sock) => callback(null, sock))
+        .catch((err) => callback(err));
+    };
+  } else if (isHttps) {
+    agent = new https.Agent({ keepAlive: true, maxSockets: 1 });
+  } else {
+    agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  }
+  async function request(method, pathOrUrl, headers = {}, body = null) {
+    let reqPath = pathOrUrl;
+    if (/^https?:\/\//i.test(pathOrUrl)) {
+      const u = new URL(pathOrUrl);
+      if (u.hostname.toLowerCase() !== host.toLowerCase()) {
+        throw new Error('cross-host pinned request');
+      }
+      reqPath = u.pathname + u.search;
+    }
+    const h = {};
+    for (const [k, v] of Object.entries(headers || {})) {
+      if (v !== undefined && v !== null) h[k] = String(v);
+    }
+    const hasHeader = (name) =>
+      Object.keys(h).some((k) => k.toLowerCase() === name.toLowerCase());
+    if (!hasHeader('Host')) h.Host = target.host;
+    if (!hasHeader('Accept-Encoding')) h['Accept-Encoding'] = 'identity';
+    const payload =
+      body === null || body === undefined ? null : Buffer.from(String(body));
+    if (payload && !hasHeader('Content-Length')) {
+      h['Content-Length'] = String(payload.length);
+    }
+    return await new Promise((resolve, reject) => {
+      const onResponse = (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks);
+          const decoded = decodeResponseBody(raw, res.headers['content-encoding']);
+          resolve({
+            status: res.statusCode || 0,
+            headers: res.headers || {},
+            text: decoded.toString('utf8'),
+          });
+        });
+        res.on('error', reject);
+      };
+      const req = (proxy || !isHttps ? http : https).request(
+        { host, port, method, path: reqPath, headers: h, agent },
+        onResponse,
+      );
+      req.setTimeout(timeoutMs, () => req.destroy(new Error('request timeout')));
+      req.on('error', reject);
+      if (payload) req.write(payload);
+      req.end();
+    });
+  }
+  return {
+    request,
+    close() {
+      try {
+        agent.destroy();
+      } catch {}
+    },
+  };
+}
+
+async function bypasserWaitCompletion(session, opts, postStarted, pingUrl) {
+  if (opts.autoWait === false) return;
+  const target = postStarted + BYPASSER_COMPLETION_AGE_MS;
+  while (true) {
+    const remaining = target - Date.now();
+    if (remaining <= 0) return;
+    await sleep(Math.min(20000, remaining));
+    if (Date.now() >= target) return;
+    try {
+      await session.request(
+        'GET',
+        `https://${BYPASSER_HOST}/cdn-cgi/trace`,
+        {
+          'User-Agent': UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          ...(pingUrl ? { Referer: pingUrl } : {}),
+        },
+      );
+    } catch {}
+  }
+}
+
+async function bypasserRedeemCompletion(session, opts, compUrl, referer, trace) {
+  const token = bypasserCompletionToken(compUrl);
+  if (!token) return null;
+  let page;
+  try {
+    page = await session.request('GET', compUrl, {
+      'User-Agent': UA,
+      Accept:
+        'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+      ...(referer ? { Referer: referer } : {}),
+    });
+  } catch (e) {
+    return {
+      failed: true,
+      error: `bypasser completion fetch failed: ${e.message}`,
+      trace,
+    };
+  }
+  const loc = page.headers.location;
+  if (
+    [301, 302, 303, 307, 308].includes(page.status) &&
+    typeof loc === 'string' &&
+    loc
+  ) {
+    const dest = new URL(loc, compUrl).href;
+    const err = bypasserFinalError(dest);
+    if (err) {
+      return { failed: true, error: `bypasser unlock ${err}`, trace };
+    }
+    gateSiteAddTrace(trace, dest);
+    debug('bypasser ->', dest);
+    return { url: dest, via: 'bypasser', steps: trace.length, trace };
+  }
+  if (page.status !== 200) {
+    return {
+      failed: true,
+      error: `bypasser completion rejected (HTTP ${page.status})`,
+      trace,
+    };
+  }
+  const html = page.text || '';
+  const nonceM = /var\s+nonce\s*=\s*["']([^"']+)["']/.exec(html);
+  const utM = /var\s+ut\s*=\s*["']([^"']+)["']/.exec(html);
+  if (!nonceM || !utM) {
+    const tg = /https?:\/\/(?:t|telegram)\.me\/[^\s"'<>\\]+/i.exec(html);
+    if (tg) {
+      const dest = tg[0];
+      const err = bypasserFinalError(dest);
+      if (err) {
+        return { failed: true, error: `bypasser unlock ${err}`, trace };
+      }
+      gateSiteAddTrace(trace, dest);
+      debug('bypasser ->', dest);
+      return { url: dest, via: 'bypasser', steps: trace.length, trace };
+    }
+    return {
+      failed: true,
+      error: 'bypasser completion page had no unlock token',
+      trace,
+    };
+  }
+  const nonce = decodeEntities(nonceM[1]);
+  const ut = decodeEntities(utM[1]);
+  const totalM = /var\s+total\s*=\s*(\d+)/.exec(html);
+  const total = totalM ? parseInt(totalM[1], 10) : 5;
+  if (opts.autoWait !== false) {
+    await sleep(Math.max(total, 0) * 1000 + BYPASSER_UNLOCK_MARGIN_MS);
+  }
+  const unlockUrl = compUrl.replace(/\/+$/, '') + '/unlock';
+  gateSiteAddTrace(trace, unlockUrl);
+  let unlock;
+  try {
+    unlock = await session.request(
+      'POST',
+      unlockUrl,
+      {
+        'User-Agent': UA,
+        Accept: 'application/json, text/plain, */*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Content-Type': 'application/json',
+        Referer: compUrl,
+        Origin: `https://${BYPASSER_HOST}`,
+      },
+      JSON.stringify({ ut }),
+    );
+  } catch (e) {
+    return { failed: true, error: `bypasser unlock failed: ${e.message}`, trace };
+  }
+  if (unlock.status !== 200) {
+    return {
+      failed: true,
+      error: `bypasser unlock rejected (HTTP ${unlock.status})`,
+      trace,
+    };
+  }
+  let payload = {};
+  try {
+    payload = JSON.parse(unlock.text || '');
+  } catch {}
+  const dest = payload && typeof payload.destination === 'string' ? payload.destination : null;
+  if (!dest) {
+    const msg = payload && typeof payload.msg === 'string' ? payload.msg : null;
+    return {
+      failed: true,
+      error:
+        'bypasser unlock returned no destination' + (msg ? `: ${msg}` : ''),
+      trace,
+    };
+  }
+  const err = bypasserFinalError(dest);
+  if (err) {
+    return { failed: true, error: `bypasser unlock ${err}`, trace };
+  }
+  gateSiteAddTrace(trace, dest);
+  debug('bypasser ->', dest);
+  return { url: dest, via: 'bypasser', steps: trace.length, trace };
+}
+
 async function resolveBypasser(start, opts) {
   if (!isBypasserUrl(start)) return null;
   const trace = [{ hop: 1, url: start }];
@@ -1344,102 +1633,187 @@ async function resolveBypasser(start, opts) {
   }
   if (/^\/c\//.test(u.pathname || '')) {
     const comp = bypasserCompletion(start);
-    if (!comp) {
+    if (comp) {
+      const err = bypasserFinalError(comp);
+      if (err) {
+        return { failed: true, error: `bypasser completion ${err}`, trace };
+      }
+      gateSiteAddTrace(trace, comp);
+      return { url: comp, via: 'bypasser', steps: trace.length, trace };
+    }
+    if (bypasserCompletionToken(start)) {
+      const session = createBypasserHttpSession(opts, start);
+      try {
+        const redeemed = await bypasserRedeemCompletion(
+          session,
+          opts,
+          start,
+          start,
+          trace,
+        );
+        return (
+          redeemed || {
+            failed: true,
+            error: 'bypasser completion payload was invalid or expired',
+            trace,
+          }
+        );
+      } finally {
+        session.close();
+      }
+    }
+    return {
+      failed: true,
+      error: 'bypasser completion payload was invalid or expired',
+      trace,
+    };
+  }
+
+  const session = createBypasserHttpSession(opts, start);
+  try {
+    const gateStarted = Date.now();
+    let page;
+    try {
+      page = await session.request('GET', start, {
+        'User-Agent': UA,
+        Accept:
+          'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+      });
+    } catch (e) {
+      return { failed: true, error: `bypasser gate fetch failed: ${e.message}`, trace };
+    }
+    if (page.status !== 200) {
       return {
         failed: true,
-        error: 'bypasser completion payload was invalid or expired',
+        error: `bypasser gate HTTP ${page.status || 0}`,
         trace,
       };
     }
-    gateSiteAddTrace(trace, comp);
-    return { url: comp, via: 'bypasser', steps: trace.length, trace };
-  }
-
-  let page;
-  try {
-    page = await fetchPage(start, '', opts);
-  } catch (e) {
-    return { failed: true, error: `bypasser gate fetch failed: ${e.message}`, trace };
-  }
-  if (page.kind !== 'html' || page.status !== 200) {
-    return {
-      failed: true,
-      error: `bypasser gate HTTP ${page.status || 0}`,
-      trace,
-    };
-  }
-  const html = page.html || '';
-  let ct = formValue(html, 'ct');
-  if (ct) ct = decodeEntities(ct);
-  if (!ct) {
-    return { failed: true, error: 'bypasser gate had no verification token', trace };
-  }
-  const answer = bypasserMathAnswer(html, ct);
-  if (answer === null) {
-    return { failed: true, error: 'bypasser math gate could not be solved', trace };
-  }
-  const fm = /<form\b[^>]*action=["']([^"']+)["']/i.exec(html);
-  const segments = (u.pathname || '').replace(/^\/+|\/+$/g, '').split('/');
-  const code = segments[segments.length - 1] || '';
-  const action = fm ? decodeEntities(fm[1]) : `/g/${code}/verify`;
-  const verifyUrl = new URL(action, start).href;
-  gateSiteAddTrace(trace, verifyUrl);
-  let post;
-  try {
-    post = await postForm(verifyUrl, { ct, answer }, opts, start);
-  } catch (e) {
-    return { failed: true, error: `bypasser verify failed: ${e.message}`, trace };
-  }
-  if (post.kind !== 'redirect' || !post.url) {
-    return {
-      failed: true,
-      error: `bypasser verification rejected (HTTP ${post.status || 0})`,
-      trace,
-    };
-  }
-  const nxt = post.url;
-  gateSiteAddTrace(trace, nxt);
-  if (isTelegramUrl(nxt)) {
-    return { url: nxt, via: 'bypasser', steps: trace.length, trace };
-  }
-  const comp = bypasserCompletion(nxt);
-  if (comp) {
-    gateSiteAddTrace(trace, comp);
-    return { url: comp, via: 'bypasser', steps: trace.length, trace };
-  }
-  if (/^https?:\/\/bypasser\.culturedalliance\.workers\.dev\/g\//i.test(nxt)) {
-    return {
-      failed: true,
-      error: 'bypasser verification looped to another gate',
-      trace,
-    };
-  }
-  let nested = null;
-  for (const variant of linkforgeProxyVariants(opts)) {
-    nested = await resolveVplinkImpl(nxt, variant);
-    if (nested && nested.ok) break;
-  }
-  if (!nested || !nested.ok) {
-    for (const hop of (nested && nested.trace) || []) {
+    const html = page.text || '';
+    let ct = formValue(html, 'ct');
+    if (ct) ct = decodeEntities(ct);
+    if (!ct) {
+      return { failed: true, error: 'bypasser gate had no verification token', trace };
+    }
+    const answer = bypasserMathAnswer(html, ct);
+    if (answer === null) {
+      return { failed: true, error: 'bypasser math gate could not be solved', trace };
+    }
+    const proof = bypasserJsProof(html, ct);
+    if (proof === null && /name=["']js_proof["']/i.test(html)) {
+      return { failed: true, error: 'bypasser js proof could not be computed', trace };
+    }
+    const fm = /<form\b[^>]*action=["']([^"']+)["']/i.exec(html);
+    const segments = (u.pathname || '').replace(/^\/+|\/+$/g, '').split('/');
+    const code = segments[segments.length - 1] || '';
+    const action = fm ? decodeEntities(fm[1]) : `/g/${code}/verify`;
+    const verifyUrl = new URL(action, start).href;
+    gateSiteAddTrace(trace, verifyUrl);
+    const postData = { ct };
+    if (proof !== null) postData.js_proof = proof;
+    postData.answer = answer;
+    if (opts.autoWait !== false) {
+      const remain = 4000 - (Date.now() - gateStarted);
+      if (remain > 0) await sleep(remain);
+    }
+    const postStarted = Date.now();
+    let post;
+    try {
+      post = await session.request(
+        'POST',
+        verifyUrl,
+        {
+          'User-Agent': UA,
+          Accept:
+            'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Referer: start,
+        },
+        new URLSearchParams(postData).toString(),
+      );
+    } catch (e) {
+      return { failed: true, error: `bypasser verify failed: ${e.message}`, trace };
+    }
+    const postLoc = post.headers.location;
+    if (
+      ![301, 302, 303, 307, 308].includes(post.status) ||
+      typeof postLoc !== 'string' ||
+      !postLoc
+    ) {
+      return {
+        failed: true,
+        error: `bypasser verification rejected (HTTP ${post.status || 0})`,
+        trace,
+      };
+    }
+    const nxt = new URL(postLoc, verifyUrl).href;
+    gateSiteAddTrace(trace, nxt);
+    if (isTelegramUrl(nxt)) {
+      return { url: nxt, via: 'bypasser', steps: trace.length, trace };
+    }
+    const comp = bypasserCompletion(nxt);
+    if (comp) {
+      const err = bypasserFinalError(comp);
+      if (err) {
+        return { failed: true, error: `bypasser completion ${err}`, trace };
+      }
+      gateSiteAddTrace(trace, comp);
+      return { url: comp, via: 'bypasser', steps: trace.length, trace };
+    }
+    if (/^https?:\/\/bypasser\.culturedalliance\.workers\.dev\/g\//i.test(nxt)) {
+      return {
+        failed: true,
+        error: 'bypasser verification looped to another gate',
+        trace,
+      };
+    }
+    let nested = null;
+    for (const variant of linkforgeProxyVariants(opts)) {
+      nested = await resolveVplinkImpl(nxt, variant);
+      if (nested && nested.ok) break;
+    }
+    if (!nested || !nested.ok) {
+      for (const hop of (nested && nested.trace) || []) {
+        gateSiteAddTrace(trace, hop.url || '');
+      }
+      return {
+        failed: true,
+        error: (nested && nested.error) || `bypasser chain failed at ${nxt}`,
+        trace,
+      };
+    }
+    for (const hop of nested.trace || []) {
       gateSiteAddTrace(trace, hop.url || '');
     }
-    return {
-      failed: true,
-      error: (nested && nested.error) || `bypasser chain failed at ${nxt}`,
-      trace,
-    };
-  }
-  for (const hop of nested.trace || []) {
-    gateSiteAddTrace(trace, hop.url || '');
-  }
-  let final = nested.url || nxt;
-  gateSiteAddTrace(trace, final);
-  const comp2 = bypasserCompletion(final);
-  if (comp2) {
-    final = comp2;
+    let final = nested.url || nxt;
     gateSiteAddTrace(trace, final);
+    const comp2 = bypasserCompletion(final);
+    if (comp2) {
+      const err = bypasserFinalError(comp2);
+      if (err) {
+        return { failed: true, error: `bypasser completion ${err}`, trace };
+      }
+      final = comp2;
+      gateSiteAddTrace(trace, final);
+      return { url: final, via: 'bypasser', steps: trace.length, trace };
+    }
+    if (bypasserCompletionToken(final)) {
+      await bypasserWaitCompletion(session, opts, postStarted, nxt);
+      const redeemed = await bypasserRedeemCompletion(
+        session,
+        opts,
+        final,
+        nxt,
+        trace,
+      );
+      if (redeemed) return redeemed;
+    }
+    return { url: final, via: 'bypasser', steps: trace.length, trace };
+  } finally {
+    session.close();
   }
-  return { url: final, via: 'bypasser', steps: trace.length, trace };
 }
 
 // ---------------------------------------------------------------------------

@@ -113,14 +113,21 @@ GET  https://vplink.in/<alias>          normal VPLINK open page -> firstp
                                              payload.d = Telegram deep link
 ```
 
-The hidden `ct` payload contains the expected answer, with the displayed math
-question as a fallback. Both resolvers decode the answer, submit the form, and
-run the resulting vplink alias through the normal fast/chain resolver. The
-GateLink `/c/<payload>` completion token is decoded locally (signed JSON with
-the final `d` Telegram URL) rather than redeeming the single-use URL from the
-wrong exit IP, so the returned destination is the Telegram bot deep link and
-never the intermediate completion page. Direct `/c/<payload>` inputs are also
-decoded.
+The hidden `ct` payload contains the expected answer and a JS proof-of-work
+(`pow`); the page script computes `js_proof` as the FNV-1a 32-bit hex hash of
+`pow`, and the form also requires a short dwell before submission. Both
+resolvers solve the answer/proof, wait out the gate timing, submit the form,
+and run the resulting vplink alias through the normal fast/chain resolver.
+
+The destination is a single-use GateLink completion URL `/c/<token>`. Once the
+shortener gate has matured (~118s), GET `/c/<token>` returns the Step 2 page
+with a signed `ut` token and a 5s countdown, then POST
+`/c/<token>/unlock` with `{"ut": ...}` returns `{"destination": "..."}` — the
+per-code Telegram deep link. Older signed `/c/<base64>.<sig>` completion
+payloads are still decoded locally into their `d` Telegram URL. Requests keep
+the same bypasser connection/IP alive during the wait; the intermediate
+completion page is never returned as success. Direct `/c/<payload>` inputs are
+also handled.
 
 ### alpha-links.in links
 
