@@ -78,7 +78,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.15';
+const VERSION = '1.8.16';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -1522,11 +1522,30 @@ function alphaJsRedirect(html, curUrl) {
   return new URL(target, curUrl).href;
 }
 
+function alphaGoogleTarget(curUrl) {
+  try {
+    const u = new URL(curUrl);
+    const host = u.hostname.toLowerCase();
+    if (!host.includes('google.')) return null;
+    for (const key of ['url', 'q']) {
+      const value = u.searchParams.get(key);
+      if (value && /^https?:\/\//i.test(value.trim())) return value.trim();
+    }
+  } catch {}
+  return null;
+}
+
 async function alphaFollow(url, referer, ua, opts) {
   let cur = url;
   let ref = referer;
   let resp = null;
   for (let i = 0; i < 10; i += 1) {
+    const googleTarget = alphaGoogleTarget(cur);
+    if (googleTarget) {
+      ref = cur;
+      cur = googleTarget;
+      continue;
+    }
     resp = await alphaRequest(cur, opts, { ua, referer: ref });
     const loc = resp.headers.get('location');
     if (resp.status >= 300 && resp.status < 400 && loc) {

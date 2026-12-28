@@ -98,7 +98,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.15"
+VERSION = "1.8.16"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -1263,9 +1263,31 @@ def _alpha_js_redirect(html: str, cur_url: str) -> str | None:
     return urljoin(cur_url, html_unescape(m.group(1).replace("&amp;", "&")))
 
 
+def _alpha_google_target(url: str):
+    """Return the destination wrapped in a google.com/url redirect link."""
+    try:
+        u = urlparse(url)
+        host = (u.hostname or "").lower()
+        if "google." not in host:
+            return None
+        qs = parse_qs(u.query)
+        for key in ("url", "q"):
+            for value in qs.get(key) or []:
+                target = html_unescape(str(value)).strip()
+                if re.match(r"^https?://", target, re.I):
+                    return target
+    except Exception:
+        return None
+    return None
+
+
 def _alpha_follow(session, url: str, referer: str, ua: str, opts: dict):
     cur, ref, resp = url, referer, None
     for _ in range(10):
+        google_target = _alpha_google_target(cur)
+        if google_target:
+            ref, cur = cur, google_target
+            continue
         resp = _alpha_http(session, "GET", cur, _alpha_headers(ua, ref), opts=opts)
         loc = resp.headers.get("Location")
         if resp.status_code in (301, 302, 303, 307, 308) and loc:
