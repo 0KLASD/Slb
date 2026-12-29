@@ -78,7 +78,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.18';
+const VERSION = '1.8.19';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -1064,7 +1064,7 @@ async function gateSiteVerify(target, opts, trace, api = null) {
   gateSiteAddTrace(trace, startUrl);
   let res = null;
   let data = null;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     res = await gateSiteRequestJson(startUrl, opts, { referer: verifyUrl });
     if (res.error) {
       return { failed: true, error: `gate-site start failed: ${res.error}`, trace };
@@ -1085,7 +1085,7 @@ async function gateSiteVerify(target, opts, trace, api = null) {
     let wait = Number(data.wait ?? 0);
     if (!Number.isFinite(wait) || wait < 0) wait = 0;
     if (opts.autoWait !== false) {
-      await sleep((Math.max(wait, 0) + 2.0 + attempt * 2.0) * 1000);
+      await sleep((Math.max(wait, 0) + 2.0 + attempt * 3.0) * 1000);
     }
     gateSiteAddTrace(trace, doneUrl);
     res = await gateSiteRequestJson(doneUrl, opts, {
@@ -1101,11 +1101,11 @@ async function gateSiteVerify(target, opts, trace, api = null) {
     if (!data || typeof data !== 'object' || !data.ok) {
       const msg = data && typeof data === 'object' ? data.msg : null;
       if (
-        attempt === 0 &&
+        attempt < 2 &&
         typeof msg === 'string' &&
         msg.toLowerCase().includes('too fast')
       ) {
-        debug('gate-site countdown too fast; retrying with fresh nonce');
+        debug('gate-site countdown too fast; retrying', attempt + 2);
         continue;
       }
       return {

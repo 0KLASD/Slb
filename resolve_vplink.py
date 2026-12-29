@@ -98,7 +98,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.18"
+VERSION = "1.8.19"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -840,7 +840,7 @@ def _gate_site_verify(target: dict, opts: dict, session, trace: list[dict], api:
     _gate_site_trace_add(trace, start_url)
     data = None
     status = 0
-    for attempt in range(2):
+    for attempt in range(3):
         data, status, err = _gate_site_request_json(start_url, opts, session, referer=verify_url)
         if err:
             return {"failed": True, "error": f"gate-site start failed: {err}", "trace": trace}
@@ -861,7 +861,7 @@ def _gate_site_verify(target: dict, opts: dict, session, trace: list[dict], api:
         if wait < 0:
             wait = 0.0
         if opts.get("auto_wait", True):
-            time.sleep(max(wait, 0.0) + 2.0 + attempt * 2.0)
+            time.sleep(max(wait, 0.0) + 2.0 + attempt * 3.0)
         _gate_site_trace_add(trace, done_url)
         data, status, err = _gate_site_request_json(
             done_url,
@@ -876,8 +876,8 @@ def _gate_site_verify(target: dict, opts: dict, session, trace: list[dict], api:
             return {"failed": True, "error": f"gate-site verification failed: {err}", "trace": trace}
         if not isinstance(data, dict) or not data.get("ok"):
             msg = data.get("msg") if isinstance(data, dict) else None
-            if attempt == 0 and isinstance(msg, str) and "too fast" in msg.lower():
-                debug("gate-site countdown too fast; retrying with fresh nonce")
+            if attempt < 2 and isinstance(msg, str) and "too fast" in msg.lower():
+                debug("gate-site countdown too fast; retrying", attempt + 2)
                 continue
             return {
                 "failed": True,

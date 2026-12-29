@@ -90,9 +90,9 @@ POST <api>/gate/done/<token>  (text/plain)   {"nonce":"..."}
 Both resolvers read the gate page to discover the API host, call `/gate/hop`,
 resolve the returned safelink alias through the shared `firstp` decoder (using
 the same edge-rotation fallback as LinkForge), then start the verify countdown,
-wait the server-provided `wait` time plus a 2s countdown margin (retrying once
-with a fresh nonce and wider margin if the API answers "Too fast") and POST the
-nonce to `/gate/done`. The
+wait the server-provided `wait` time plus a 2s countdown margin (retrying up to
+twice with a fresh nonce and wider margins if the API answers "Too fast") and
+POST the nonce to `/gate/done`. The
 alias can be an `arolinks.com` or `vplink.in` page; the VPLINK walker rotates
 sibling edges and skips exits showing `VPN Detected` or stalling on the opening
 page. A `/verify/<token>` URL works directly too. API rejections (for example an expired
