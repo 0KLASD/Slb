@@ -303,13 +303,18 @@ this flow. It pins every request to one bringyour exit IP and:
    alias with that gate `Referer` to get the open page. Direct
    `vplink.in/<code>` links use this same gate session after the fast path
    misses;
-2. solves the page's Turnstile action/cData (these widget parameters stay
-   stable for the alias session), then reloads the open page for a fresh signed
-   `arolinks_sec_token` and waits out the page/server freshness delay (~16s)
-   before submitting; with `--no-resolvr` this uses the local browser over a
-   TLS-intercepting local proxy pinned to the same exit, while Resolvr enabled
-   (default) uses the Resolvr API for at most 2 attempts (passing a custom
-   plain-HTTP proxy through when configured);
+2. solves the page's Turnstile action/cData with the **AntiTurnstile gateway
+   first** (these widget parameters stay stable for the alias session), then
+   reloads the open page for a fresh signed `arolinks_sec_token` and waits out
+   the page/server freshness delay (~16s) before submitting. If the gateway is
+   disabled (`--no-antiturnstile`) or fails, the existing local-browser and
+   Resolvr fallbacks remain available; Resolvr is capped at 2 attempts and is
+   skipped with `--no-resolvr`. Before posting, the gate solves Cloudflare's
+   `/links/go` managed challenge locally with
+   `proofofbots/cloudflare-challenge-solver` (no browser), re-pins the session
+   to the solver's exit address and installs the matching `cf_clearance` and
+   Chrome User-Agent/header set. This clearance step is skipped with
+   `--no-local-solver`;
 3. submits the form to `/links/go` with `Content-Type:
    application/x-www-form-urlencoded; charset=UTF-8`, `_csrfToken`,
    `ad_form_data`, `arolinks_sec_token`, and the fresh
@@ -327,7 +332,11 @@ this flow. It pins every request to one bringyour exit IP and:
 
 Long cooldown/solver waits print labeled progress lines to stderr (for both
 CLIs and libraries), while `--json` keeps stdout as clean JSON. The Node helper
-allows up to 10 minutes for a multi-alias gate chain.
+allows up to 10 minutes for a multi-alias gate chain. The no-browser clearance
+step uses the `cloudflare-challenge-solver` Python package (v1.2+ recommended;
+run `python3 -m cloudflare_challenge_solver update` if its cached binary is
+older); if it is unavailable, the gate continues with the browser/Resolvr
+fallback path.
 
 The pinned helper is invoked by both Python (`import vplink_gate`) and Node
 (`tryVplinkGate` spawns `python3 vplink_gate.py`), so CLI and library results
@@ -349,10 +358,13 @@ still goes direct without trying the built-in edges or siblings. The Node
 client honors the per-request proxy directly instead of relying on Node's
 startup-only environment proxy.
 
-Turnstile is solved by a **local warm-browser solver** (default), then the paid
-**resolvr API**, then a full browser session. The local solver
-(`turnstile_solver.py`) keeps one stealth Chromium warm and solves the widget
-in ~2s for free; the resolver POSTs the token and walks the rest of the chain
+Turnstile is solved by the **AntiTurnstile gateway** first (primary,
+`ANTITURNSTILE=off` or `--no-antiturnstile` disables it), then the **local
+warm-browser solver**, then the paid **resolvr API**, then a full browser
+session. The local solver (`turnstile_solver.py`) keeps one stealth Chromium
+warm and solves the widget in ~2s for free; the gateway and local tokens are
+POSTed with the widget's `data-cdata` value (required by LinkForge). The
+resolver POSTs the token and walks the rest of the chain
 over plain HTTP — follow the hand-off, solve the safelink widget the same way,
 then read the step page's `REDIRECT_URL` or submit its `tpForm`. Direct codes
 resolve in ~5–9s. Codes that land in the freeshare/vplink family walk their
@@ -504,7 +516,7 @@ hop `trace`, and `start` when the destination carries a Telegram start payload.
 
 Options: `--json`, `--verbose`, `--debug`, `--max-hops N`,
 `--timeout SECONDS`, `--proxy URL`, `--slow`, `--browser-timeout SECONDS`,
-`--resolvr-key KEY`, `--no-local-solver`, `--no-resolvr`.
+`--resolvr-key KEY`, `--no-local-solver`, `--no-antiturnstile`, `--no-resolvr`.
 
 ## Usage (Python)
 
@@ -525,7 +537,7 @@ python3 resolve_vplink.py https://vplink.in/HceiF
 
 Same options: `--json`, `--verbose`, `--debug`, `--max-hops N`,
 `--timeout SECONDS`, `--proxy URL`, `--slow`, `--browser-timeout SECONDS`,
-`--resolvr-key KEY`, `--no-local-solver`, `--no-resolvr`.
+`--resolvr-key KEY`, `--no-local-solver`, `--no-antiturnstile`, `--no-resolvr`.
 
 ## Library use
 

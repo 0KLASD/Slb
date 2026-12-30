@@ -98,7 +98,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.20"
+VERSION = "1.8.21"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -127,6 +127,7 @@ DEFAULTS = {
     "local_solver": True,
     "resolvr": True,
     "resolvr_key": None,
+    "antiturnstile": True,
 }
 
 # LinkForge shortens freeshare URLs. Opening one requires a real Turnstile
@@ -157,6 +158,7 @@ RESOLVR_ENDPOINT = "https://api.resolvr.com/v1/task"
 DEFAULT_RESOLVR_KEY = "sk_live_329898accddb7b28a072ad1de3efa122"
 SITEKEY_RE = re.compile(r"""data-sitekey=["']([^"']+)["']""", re.I)
 SITEACTION_RE = re.compile(r"""data-action=["']([^"']+)["']""", re.I)
+SITECDATA_RE = re.compile(r"""data-cdata=["']([^"']+)["']""", re.I)
 TP_FORM_RE = re.compile(
     r"""<form[^>]*name=["']tp["'][^>]*action=["']([^"']+)["'][^>]*>""", re.I
 )
@@ -4801,6 +4803,29 @@ def _local_clearance(url: str, opts: dict) -> dict | None:
     return result
 
 
+def _antiturnstile_solve(url: str, sitekey: str | None, action: str | None,
+                         opts: dict, cdata: str | None = None) -> str | None:
+    """Primary solver: AntiTurnstile gateway (antiturnstile_solver.py)."""
+    if not opts.get("antiturnstile", True):
+        return None
+    try:
+        import antiturnstile_solver as ats
+    except Exception as e:
+        debug("antiturnstile import failed:", str(e)[:120])
+        return None
+    token = ats.solve(
+        url,
+        sitekey or "",
+        action,
+        cdata=cdata,
+        timeout=90.0,
+        debug_fn=debug,
+    )
+    if token:
+        debug("turnstile: antiturnstile solve")
+    return token
+
+
 def _local_solve(url: str, sitekey: str | None, action: str | None, opts: dict) -> str | None:
     """Solve through the local warm-browser daemon (turnstile_solver.py)."""
     try:
@@ -4820,8 +4845,12 @@ def _local_solve(url: str, sitekey: str | None, action: str | None, opts: dict) 
     return token
 
 
-def _solve_turnstile(url: str, sitekey: str | None, action: str | None, opts: dict) -> str | None:
-    """Prefer the free local solver, then the paid resolvr API."""
+def _solve_turnstile(url: str, sitekey: str | None, action: str | None, opts: dict,
+                     cdata: str | None = None) -> str | None:
+    """Prefer the primary AntiTurnstile gateway, then local, then resolvr."""
+    token = _antiturnstile_solve(url, sitekey, action, opts, cdata=cdata)
+    if token:
+        return token
     if opts.get("local_solver", True):
         token = _local_solve(url, sitekey, action, opts)
         if not token:
@@ -4907,8 +4936,10 @@ def _resolve_linkforge_api(start: str, opts: dict):
     """
     if not opts.get("api_fast", True):
         return None, None
-    if not opts.get("local_solver", True) and not (
-        opts.get("resolvr", True) and _resolvr_key(opts)
+    if (
+        not opts.get("antiturnstile", True)
+        and not opts.get("local_solver", True)
+        and not (opts.get("resolvr", True) and _resolvr_key(opts))
     ):
         return None, None
     trace: list[dict] = [{"hop": 1, "url": start}]
@@ -4933,7 +4964,11 @@ def _resolve_linkforge_api(start: str, opts: dict):
         debug("api: no Turnstile widget on the LinkForge page")
         return None, None
     action = SITEACTION_RE.search(html)
-    token = _solve_turnstile(start, sitekey.group(1), action.group(1) if action else None, opts)
+    cdata = SITECDATA_RE.search(html)
+    token = _solve_turnstile(
+        start, sitekey.group(1), action.group(1) if action else None, opts,
+        cdata=cdata.group(1) if cdata else None,
+    )
     if not token:
         return None, None
     try:
@@ -5011,7 +5046,11 @@ def _resolve_linkforge_api(start: str, opts: dict):
         sitekey = SITEKEY_RE.search(html)
         if sitekey and solves < 2:
             action = SITEACTION_RE.search(html)
-            token = _solve_turnstile(current, sitekey.group(1), action.group(1) if action else None, opts)
+            cdata_m = SITECDATA_RE.search(html)
+            token = _solve_turnstile(
+                current, sitekey.group(1), action.group(1) if action else None, opts,
+                cdata=cdata_m.group(1) if cdata_m else None,
+            )
             if token:
                 solves += 1
                 host = urlparse(current).hostname or ""
@@ -5089,7 +5128,7 @@ def _try_vplink_gate(token: str, opts: dict, trace: list[dict]):
     Returns a finished resolver result when the gate answered, None when the
     token belongs to a legacy flow (or the local solver is disabled).
     """
-    if not opts.get("local_solver", True):
+    if not opts.get("local_solver", True) and not opts.get("antiturnstile", True):
         return None
     try:
         import vplink_gate
@@ -5113,6 +5152,8 @@ def _try_vplink_gate(token: str, opts: dict, trace: list[dict]):
             timeout=float(opts.get("timeout", 20.0)),
             use_resolvr=use_resolvr,
             resolvr_key=resolvr_key,
+            use_antiturnstile=bool(opts.get("antiturnstile", True)),
+            use_local_solver=bool(opts.get("local_solver", True)),
         )
     except Exception as e:
         debug("vplink gate failed:", str(e))
@@ -5166,6 +5207,8 @@ def _try_vplink_direct(start: str, opts: dict):
             timeout=float(opts.get("timeout", 20.0)),
             use_resolvr=use_resolvr,
             resolvr_key=resolvr_key,
+            use_antiturnstile=bool(opts.get("antiturnstile", True)),
+            use_local_solver=bool(opts.get("local_solver", True)),
         )
     except Exception as e:
         debug("vplink direct gate failed:", str(e))
@@ -5596,6 +5639,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="skip the local warm-browser Turnstile solver",
     )
     p.add_argument(
+        "--no-antiturnstile",
+        action="store_true",
+        help="skip the primary AntiTurnstile gateway solver",
+    )
+    p.add_argument(
         "--browser-timeout",
         type=float,
         default=DEFAULTS["browser_timeout"],
@@ -5621,6 +5669,7 @@ def main(argv=None) -> int:
         "local_solver": not args.no_local_solver,
         "resolvr": not args.no_resolvr,
         "resolvr_key": args.resolvr_key,
+        "antiturnstile": not args.no_antiturnstile,
     }
     if args.proxy is not None:
         opts["proxy"] = args.proxy

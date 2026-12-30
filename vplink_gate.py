@@ -183,6 +183,10 @@ class EdgeProxy:
                 m = re.search(rb"^ip=(.+)$", body, re.M)
                 ip = m.group(1).decode().strip() if m else None
                 if ip == target_ip:
+                    try:
+                        st.outer.settimeout(self.timeout)
+                    except Exception:
+                        pass
                     return st
                 st.close()
             except Exception as e:
@@ -383,6 +387,8 @@ class PinnedClient:
         self.target_ip = target_ip
         self.conns = {}
         self.jar = CookieStore()
+        self.ua = UA
+        self.clearance = None
 
     def _conn(self, host: str):
         st = self.conns.get(host)
@@ -390,6 +396,10 @@ class PinnedClient:
             st = self.proxy.open_pinned(host, self.target_ip)
             if st is None:
                 raise GateError(f"could not pin edge exit {self.target_ip} for {host}")
+            try:
+                st.outer.settimeout(max(20.0, float(self.proxy.timeout)))
+            except Exception:
+                pass
             self.conns[host] = st
         return st
 
@@ -405,7 +415,7 @@ class PinnedClient:
         lines = [
             f"{method} {path} HTTP/1.1",
             f"Host: {host}",
-            f"User-Agent: {hdrs.get('user-agent', UA)}",
+            f"User-Agent: {hdrs.get('user-agent', self.ua)}",
             f"Accept: {hdrs.get('accept', 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8')}",
             f"Accept-Language: {hdrs.get('accept-language', 'en-US,en;q=0.9')}",
             "Accept-Encoding: identity",
@@ -760,6 +770,92 @@ def parse_gate_page(txt: str):
     }
 
 
+def solve_antiturnstile(origin_url: str, page: dict, debug: bool, debug_fn,
+                       timeout: float = SOLVER_TIMEOUT_S,
+                       enabled: bool = True):
+    """Primary solver: the AntiTurnstile gateway from antiturnstile_solver.py."""
+    if not enabled:
+        return None
+    try:
+        import antiturnstile_solver as ats
+    except Exception as e:
+        _log(debug, debug_fn, "antiturnstile unavailable:", str(e)[:140])
+        return None
+    token = ats.solve(
+        origin_url,
+        page.get("sitekey") or "",
+        page.get("action") or None,
+        cdata=page.get("cdata") or None,
+        timeout=max(30.0, timeout),
+        debug_fn=debug_fn,
+    )
+    if token:
+        _log(debug, debug_fn, "antiturnstile solved")
+        return {"token": token, "cookies": [], "proxy_ip": ""}
+    _log(debug, debug_fn, "antiturnstile returned no token")
+    return None
+
+
+def solve_cloudflare_clearance(proxy_url: str, debug: bool, debug_fn,
+                                timeout: float = 35.0):
+    """Solve the /links/go Cloudflare managed challenge locally.
+
+    Uses proofofbots/cloudflare-challenge-solver (no browser) and returns the
+    clearance cookie, the matching Chrome UA/header set and the exit address
+    the solve ran through.  The gate session is then re-pinned to that exit so
+    both the VPLINK token IP and cf_clearance agree.
+    """
+    if not proxy_url:
+        return None
+    try:
+        import warnings
+        warnings.filterwarnings("ignore", message="Unverified HTTPS request")
+        from cloudflare_challenge_solver import solve as cf_solve
+    except Exception as e:
+        _log(debug, debug_fn, "cloudflare-challenge-solver unavailable:", str(e)[:120])
+        return None
+    try:
+        res = cf_solve(
+            "https://vplink.in/links/go",
+            proxy=proxy_url,
+            wait=max(20.0, min(float(timeout), 45.0)),
+            clearance_only=True,
+        )
+    except Exception as e:
+        _log(debug, debug_fn, "cloudflare clearance solve failed:", str(e)[:160])
+        return None
+    if not isinstance(res, dict) or not res.get("cleared"):
+        _log(debug, debug_fn, "cloudflare clearance not cleared:",
+             (res or {}).get("verdict"), (res or {}).get("verdict_text"))
+        return None
+    cookies = []
+    for c in res.get("cookies") or []:
+        if isinstance(c, dict) and c.get("name") == "cf_clearance" and c.get("value"):
+            cookies.append({"name": "cf_clearance", "value": str(c["value"])})
+    if not cookies:
+        _log(debug, debug_fn, "cloudflare clearance had no cf_clearance cookie")
+        return None
+    exit_ip = res.get("exit_address") or ((res.get("exit") or {}).get("address") or "")
+    if not exit_ip:
+        _log(debug, debug_fn, "cloudflare clearance had no exit address")
+        return None
+    headers = {}
+    for pair in res.get("headers") or []:
+        if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+            k = str(pair[0]).lower()
+            if k not in ("cookie", "host", "content-length"):
+                headers[k] = str(pair[1])
+    ua = res.get("user_agent") or headers.get("user-agent") or UA
+    _log(debug, debug_fn, "cloudflare clearance solved",
+         "exit", exit_ip, "ua", ua[:48], "elapsed", res.get("elapsed_ms"))
+    return {
+        "cookies": cookies,
+        "headers": headers,
+        "user_agent": ua,
+        "exit_ip": exit_ip,
+    }
+
+
 def solve_resolvr(edge: EdgeProxy, origin_url: str, page: dict, key: str,
                   debug: bool, debug_fn, timeout: float = SOLVER_TIMEOUT_S):
     """Solve the VPLINK Turnstile widget with the paid Resolvr API."""
@@ -1066,7 +1162,9 @@ def _proxy_variants(proxy_url: str):
 def resolve_linkforge_token(token: str, proxy_url: str = "", debug: bool = False,
                             debug_fn=None, timeout: float = 20.0,
                             use_resolvr: bool = False,
-                            resolvr_key: str = "") -> dict:
+                            resolvr_key: str = "",
+                            use_antiturnstile: bool = True,
+                            use_local_solver: bool = True) -> dict:
     """Return {ok, url, handled, error, trace} for a freeshare token."""
     trace = []
     if not proxy_url:
@@ -1153,6 +1251,8 @@ def resolve_linkforge_token(token: str, proxy_url: str = "", debug: bool = False
                             cli, loc, debug, debug_fn, attempt_trace,
                             deadline=deadline, use_resolvr=use_resolvr,
                             resolvr_key=resolvr_key,
+                            use_antiturnstile=use_antiturnstile,
+                            use_local_solver=use_local_solver,
                         )
                         result["handled"] = True
                         result["trace"] = attempt_trace
@@ -1199,9 +1299,10 @@ def _open_alias_page(cli: PinnedClient, alias_url: str, debug: bool, debug_fn,
     """
     if not trace or trace[-1] != alias_url:
         trace.append(alias_url)
+    ua = getattr(cli, "ua", UA)
     t_alias = time.time()
     headers = {
-        "User-Agent": UA,
+        "User-Agent": ua,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
@@ -1231,7 +1332,7 @@ def _open_alias_page(cli: PinnedClient, alias_url: str, debug: bool, debug_fn,
         cli.request(
             "GET", alias_url,
             headers={
-                "User-Agent": UA,
+                "User-Agent": ua,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Accept-Language": "en-US,en;q=0.9",
                 "Referer": learn_url,
@@ -1271,15 +1372,21 @@ def _open_alias_page(cli: PinnedClient, alias_url: str, debug: bool, debug_fn,
     for attempt in range(12):
         if deadline is not None and time.time() >= deadline:
             raise GateError("vplink gate deadline reached")
-        st2, rh2, setc2, txt2 = cli.request(
-            "GET", alias_url,
-            headers={
-                "User-Agent": UA,
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9",
-                "Referer": gate_url,
-            },
-        )
+        try:
+            st2, rh2, setc2, txt2 = cli.request(
+                "GET", alias_url,
+                headers={
+                    "User-Agent": ua,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                    "Referer": gate_url,
+                },
+            )
+        except Exception as e:
+            last_st = None
+            _log(debug, debug_fn, "gate open fetch error", attempt + 1, str(e)[:120])
+            time.sleep(2.0)
+            continue
         last_st = st2
         _log(debug, debug_fn, "gate open fetch", st2, len(txt2 or ""),
              "attempt", attempt + 1, "age", round(time.time() - t_alias, 1))
@@ -1311,12 +1418,30 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
                           deadline: float | None = None,
                           use_resolvr: bool = False,
                           resolvr_key: str = "",
+                          use_antiturnstile: bool = True,
+                          use_local_solver: bool = True,
                           pre_open=None,
                           t_alias_override: float | None = None) -> dict:
     if deadline is not None and time.time() > deadline:
         raise GateError("vplink gate deadline reached")
+    if depth == 0 and use_local_solver and getattr(cli, "clearance", None) is None:
+        clearance = solve_cloudflare_clearance(
+            cli.proxy.url, debug, debug_fn, timeout=SOLVER_TIMEOUT_S,
+        )
+        if clearance:
+            if clearance["exit_ip"] != cli.target_ip:
+                _log(debug, debug_fn, "gate clearance exit", clearance["exit_ip"],
+                     "re-pinning from", cli.target_ip)
+                try:
+                    cli.close()
+                except Exception:
+                    pass
+                cli.target_ip = clearance["exit_ip"]
+            cli.ua = clearance["user_agent"]
+            cli.clearance = clearance
     edge = cli.proxy
     target = cli.target_ip
+    ua = getattr(cli, "ua", UA)
     if pre_open is not None:
         t_alias = t_alias_override if t_alias_override is not None else time.time()
         parsed, open_url, open_ref = pre_open
@@ -1361,6 +1486,7 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
     token = None
     solver_cookies = []
     solve_page = parsed
+    used_antiturnstile = False
     max_attempts = SOLVER_ATTEMPTS_RESOLVR if use_resolvr else 4
     while attempts < max_attempts:
         _log(debug, debug_fn, "solve token age",
@@ -1376,16 +1502,22 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
                 f"[vp] vplink: solving verification (attempt {attempts + 1}/{max_attempts})...",
                 file=sys.stderr, flush=True,
             )
-        if use_resolvr:
-            solved = solve_resolvr(
-                edge, open_url, solve_page, resolvr_key, debug, debug_fn,
-                timeout=SOLVER_TIMEOUT_S,
-            )
-        else:
-            solved = solve_turnstile(
-                edge, open_url, solve_page, debug, debug_fn, timeout=SOLVER_TIMEOUT_S,
-                target_ip=target,
-            )
+        solved = solve_antiturnstile(
+            open_url, solve_page, debug, debug_fn, timeout=SOLVER_TIMEOUT_S,
+            enabled=use_antiturnstile,
+        )
+        used_antiturnstile = bool(solved)
+        if not solved:
+            if use_resolvr:
+                solved = solve_resolvr(
+                    edge, open_url, solve_page, resolvr_key, debug, debug_fn,
+                    timeout=SOLVER_TIMEOUT_S,
+                )
+            else:
+                solved = solve_turnstile(
+                    edge, open_url, solve_page, debug, debug_fn, timeout=SOLVER_TIMEOUT_S,
+                    target_ip=target,
+                )
         attempts += 1
         if solved and solved.get("token"):
             # The Turnstile widget parameters (sitekey/action/cData) stay
@@ -1398,7 +1530,7 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
                 "GET", open_url,
                 headers={
                     "Referer": open_ref,
-                    "User-Agent": UA,
+                    "User-Agent": ua,
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 },
             )
@@ -1434,7 +1566,7 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
             "GET", open_url,
             headers={
                 "Referer": open_ref,
-                "User-Agent": UA,
+                "User-Agent": ua,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             },
         )
@@ -1444,60 +1576,136 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
                 solve_page = next_page
     if not token or not final_page:
         raise GateError("VPLINK Turnstile was not solved")
-    tok_ts = final_page["payload"].get("ts") or time.time()
-    release_at = max(t_alias + COOLDOWN_S, tok_ts + MIN_TOKEN_AGE_S)
-    rem = release_at - time.time()
-    _log(debug, debug_fn, "release wait", round(rem, 1),
-         "session age", round(time.time() - t_alias, 1),
-         "token age", round(time.time() - tok_ts, 1))
-    if rem > 0:
-        if rem > 5:
-            print(
-                f"[vp] vplink: waiting {int(rem)}s for gate timer...",
-                file=sys.stderr, flush=True,
+    def post_go(token_val: str, cookies_val: list, page_val: dict):
+        tok_ts = page_val["payload"].get("ts") or time.time()
+        release_at = max(t_alias + COOLDOWN_S, tok_ts + MIN_TOKEN_AGE_S)
+        rem = release_at - time.time()
+        _log(debug, debug_fn, "release wait", round(rem, 1),
+             "session age", round(time.time() - t_alias, 1),
+             "token age", round(time.time() - tok_ts, 1))
+        if rem > 0:
+            if rem > 5:
+                print(
+                    f"[vp] vplink: waiting {int(rem)}s for gate timer...",
+                    file=sys.stderr, flush=True,
+                )
+            time.sleep(rem)
+        # Cloudflare challenges POST /links/go directly.  Install the local
+        # solver's cf_clearance for the pinned exit, plus the Turnstile solver's
+        # cookies when the browser fallback was used.
+        for c in cookies_val:
+            dom = (c.get("domain") or "").lower()
+            if "vplink.in" in dom:
+                attrs = f"domain={c.get('domain') or '.vplink.in'}; path={c.get('path') or '/'}"
+                cli.jar.add_set_cookies("vplink.in", [f"{c['name']}={c['value']}; {attrs}"])
+        clr = getattr(cli, "clearance", None)
+        if clr:
+            cli.jar.add_set_cookies(
+                VPLINK_HOST,
+                [f"{c['name']}={c['value']}; path=/" for c in clr.get("cookies") or []],
             )
-        time.sleep(rem)
-    # Cloudflare challenges POST /links/go directly; the fair-play solution
-    # is the clearance cookie issued by the Turnstile solve we just completed
-    # from the same pinned exit.
-    for c in solver_cookies:
-        dom = (c.get("domain") or "").lower()
-        if "vplink.in" in dom:
-            attrs = f"domain={c.get('domain') or '.vplink.in'}; path={c.get('path') or '/'}"
-            cli.jar.add_set_cookies("vplink.in", [f"{c['name']}={c['value']}; {attrs}"])
-    # The page JS sets these anti-adblock/session cookies before the form is
-    # submitted; the worker rejects the go request with {"url":"#"} without them.
-    cli.jar.add_set_cookies(VPLINK_HOST, ["ab=2; path=/", "PHPREFS=full; path=/"])
-    _log(debug, debug_fn, "post cookies",
-         [(c[0], c[2]) for c in cli.jar.cookies if c[1] == VPLINK_HOST])
-    vals = dict(final_page["fields"])
-    vals["_method"] = "POST"
-    vals["arolinks_sec_token"] = final_page["arotok"]
-    vals["cf-turnstile-response"] = token
-    body = urllib.parse.urlencode(vals)
-    headers = {
-        "User-Agent": UA,
-        "Accept": "application/json, text/javascript, */*; q=0.01",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-        "X-Requested-With": "XMLHttpRequest",
-        "Origin": "https://vplink.in",
-        "Referer": open_url,
-        "sec-ch-ua": '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"',
-        "sec-ch-ua-mobile": "?0",
-        "sec-ch-ua-platform": '"Linux"',
-        "sec-ch-ua-platform-version": '"15.0.0"',
-        "sec-ch-ua-model": '"NIC-LX2"',
-        "sec-ch-ua-arch": '""',
-        "sec-ch-ua-bitness": '""',
-        "sec-fetch-site": "same-origin",
-        "sec-fetch-mode": "cors",
-        "sec-fetch-dest": "empty",
-        "dnt": "1",
-    }
-    st, rh, setc, resp = cli.request(
-        "POST", "https://vplink.in/links/go", headers=headers, body=body
-    )
+        # The page JS sets these anti-adblock/session cookies before the form is
+        # submitted; the worker rejects the go request with {"url":"#"} without them.
+        cli.jar.add_set_cookies(VPLINK_HOST, ["ab=2; path=/", "PHPREFS=full; path=/"])
+        _log(debug, debug_fn, "post cookies",
+             [(c[0], c[2]) for c in cli.jar.cookies if c[1] == VPLINK_HOST])
+        vals = dict(page_val["fields"])
+        vals["_method"] = "POST"
+        vals["arolinks_sec_token"] = page_val["arotok"]
+        vals["cf-turnstile-response"] = token_val
+        body = urllib.parse.urlencode(vals)
+        headers = {}
+        if clr:
+            headers.update({
+                k.lower(): v for k, v in (clr.get("headers") or {}).items()
+                if k.lower() not in ("cookie", "host", "content-length",
+                                     "accept-encoding", "accept", "referer",
+                                     "sec-fetch-site", "sec-fetch-mode",
+                                     "sec-fetch-user", "sec-fetch-dest",
+                                     "upgrade-insecure-requests")
+            })
+        headers.update({
+            "User-Agent": ua,
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Accept-Language": headers.get("accept-language", "en-US,en;q=0.9"),
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": "https://vplink.in",
+            "Referer": open_url,
+            "sec-ch-ua": headers.get("sec-ch-ua", '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"'),
+            "sec-ch-ua-mobile": headers.get("sec-ch-ua-mobile", "?0"),
+            "sec-ch-ua-platform": headers.get("sec-ch-ua-platform", '"Linux"'),
+            "sec-ch-ua-platform-version": headers.get("sec-ch-ua-platform-version", '"15.0.0"'),
+            "sec-ch-ua-model": headers.get("sec-ch-ua-model", '"NIC-LX2"'),
+            "sec-ch-ua-arch": headers.get("sec-ch-ua-arch", '""'),
+            "sec-ch-ua-bitness": headers.get("sec-ch-ua-bitness", '""'),
+            "sec-fetch-site": "same-origin",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-dest": "empty",
+            "dnt": "1",
+        })
+        return cli.request(
+            "POST", "https://vplink.in/links/go", headers=headers, body=body
+        )
+
+    st, rh, setc, resp = post_go(token, solver_cookies, final_page)
+    if (
+        used_antiturnstile
+        and st == 403
+        and (
+            "just a moment" in (resp or "").lower()
+            or "challenge" in (rh.get("cf-mitigated") or "").lower()
+        )
+    ):
+        # The AntiTurnstile gateway returns a widget token but not the
+        # Cloudflare edge clearance cookie bound to our pinned exit, so the
+        # literal /links/go WAF rejects the post. Re-solve locally in the same
+        # still-valid session to obtain cf_clearance + token, then retry once.
+        _log(debug, debug_fn, "links/go challenged; using local clearance fallback")
+        print(
+            "[vp] vplink: gate requires browser clearance; retrying with local solver...",
+            file=sys.stderr, flush=True,
+        )
+        fallback = None
+        for fb_attempt in range(2):
+            if fb_attempt:
+                print(
+                    "[vp] vplink: local clearance attempt failed; retrying...",
+                    file=sys.stderr, flush=True,
+                )
+            fallback = solve_turnstile(
+                edge, open_url, solve_page, debug, debug_fn, timeout=SOLVER_TIMEOUT_S,
+                target_ip=target,
+            )
+            if fallback and fallback.get("token"):
+                break
+        if not fallback or not fallback.get("token"):
+            raise GateError("vplink links/go HTTP 403 (local clearance fallback failed)")
+        st, rh, setc, fresh_txt = cli.request(
+            "GET", open_url,
+            headers={
+                "Referer": open_ref,
+                "User-Agent": ua,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            },
+        )
+        if st != 200:
+            raise GateError(f"vplink fresh open page after clearance HTTP {st}")
+        fresh_page = parse_gate_page(fresh_txt)
+        if not fresh_page:
+            raise GateError("vplink fresh open page after clearance had no go-link form")
+        if fresh_page["payload"].get("ip") != target:
+            raise GateError("fresh token IP does not match pinned edge exit")
+        if (
+            fresh_page["sitekey"] != solve_page["sitekey"]
+            or fresh_page["action"] != solve_page["action"]
+            or fresh_page["cdata"] != solve_page["cdata"]
+        ):
+            raise GateError("vplink captcha params changed before clearance retry")
+        token = fallback["token"]
+        solver_cookies = fallback.get("cookies") or []
+        final_page = fresh_page
+        st, rh, setc, resp = post_go(token, solver_cookies, final_page)
     _log(debug, debug_fn, "links/go", st, (resp or "")[:160])
     if st != 200:
         raise GateError(f"vplink links/go HTTP {st}")
@@ -1525,7 +1733,7 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
     st, rh, setc, red_body = cli.request(
         "GET", redirect_url,
         headers={
-            "User-Agent": UA,
+            "User-Agent": ua,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Referer": open_url,
         },
@@ -1549,7 +1757,7 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
     fst, frh, fsetc, fbody = cli.request(
         "GET", finish,
         headers={
-            "User-Agent": UA,
+            "User-Agent": ua,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
             "Accept-Language": "en-US,en;q=0.9",
             "Referer": "https://vplink.in/",
@@ -1578,6 +1786,8 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
             return _resolve_gate_session(
                 cli, final, debug, debug_fn, trace, depth + 1, deadline=deadline,
                 use_resolvr=use_resolvr, resolvr_key=resolvr_key,
+                use_antiturnstile=use_antiturnstile,
+                use_local_solver=use_local_solver,
             )
         raise GateError("finish redirected to " + final[:120])
     if fst == 200 and "Almost there" in (fbody or ""):
@@ -1585,7 +1795,7 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
         if m and depth < 4:
             cont = urllib.parse.urljoin(finish, html.unescape(m.group(1)).replace("&amp;", "&"))
             r2st, r2h, r2setc, r2body = cli.request(
-                "GET", cont, headers={"User-Agent": UA, "Referer": finish}
+                "GET", cont, headers={"User-Agent": ua, "Referer": finish}
             )
             r2loc = r2h.get("location")
             _log(debug, debug_fn, "finish recover", r2st, (r2loc or "")[:160])
@@ -1601,6 +1811,8 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
                         cli, nxt, debug, debug_fn, trace, depth + 1,
                         deadline=deadline, use_resolvr=use_resolvr,
                         resolvr_key=resolvr_key,
+                        use_antiturnstile=use_antiturnstile,
+                        use_local_solver=use_local_solver,
                     )
             raise GateError("freeshare recover did not reach Telegram or a vplink alias")
     raise GateError(f"freeshare finish rejected the token (HTTP {fst}, {len(fbody)} bytes)")
@@ -1609,7 +1821,9 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
 def resolve_vplink_direct(url: str, proxy_url: str = "", debug: bool = False,
                           debug_fn=None, timeout: float = 20.0,
                           use_resolvr: bool = False,
-                          resolvr_key: str = "") -> dict:
+                          resolvr_key: str = "",
+                          use_antiturnstile: bool = True,
+                          use_local_solver: bool = True) -> dict:
     """Resolve a direct vplink.in/<alias> link through the /links/go gate."""
     trace = []
     if not proxy_url:
@@ -1638,6 +1852,7 @@ def resolve_vplink_direct(url: str, proxy_url: str = "", debug: bool = False,
                 cli, url, debug, debug_fn, attempt_trace,
                 deadline=deadline, use_resolvr=use_resolvr,
                 resolvr_key=resolvr_key,
+                use_antiturnstile=use_antiturnstile,
             )
             result["handled"] = True
             result["trace"] = attempt_trace
@@ -1664,6 +1879,10 @@ def main(argv=None):
     ap.add_argument("--resolvr", action="store_true",
                     help="solve the gate Turnstile with Resolvr (2 attempts)")
     ap.add_argument("--resolvr-key", default="")
+    ap.add_argument("--no-antiturnstile", action="store_true",
+                    help="skip the primary AntiTurnstile gateway solver")
+    ap.add_argument("--no-local-solver", action="store_true",
+                    help="skip the local Cloudflare/browser fallback solver")
     ap.add_argument("--direct", action="store_true",
                     help="resolve a direct vplink.in alias URL")
     args = ap.parse_args(argv)
@@ -1673,12 +1892,14 @@ def main(argv=None):
         res = resolve_vplink_direct(
             args.token, args.proxy, debug=dbg, debug_fn=None,
             timeout=args.timeout, use_resolvr=args.resolvr, resolvr_key=rkey,
+            use_antiturnstile=not args.no_antiturnstile,
+            use_local_solver=not args.no_local_solver,
         )
     else:
         res = resolve_linkforge_token(
             args.token, args.proxy, debug=dbg,
             debug_fn=None, timeout=args.timeout, use_resolvr=args.resolvr,
-            resolvr_key=rkey,
+            resolvr_key=rkey, use_antiturnstile=not args.no_antiturnstile,
         )
     print(json.dumps(res))
     return 0 if res.get("ok") else 1

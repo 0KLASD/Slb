@@ -78,7 +78,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.20';
+const VERSION = '1.8.21';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -106,6 +106,7 @@ const DEFAULTS = {
   localSolver: true,
   resolvr: true,
   resolvrKey: null,
+  antiturnstile: true,
 };
 
 const LINKFORGE_HOST = 'url.shortners.workers.dev';
@@ -122,8 +123,11 @@ const TELEGRAM_DEST_RE =
 
 const RESOLVR_ENDPOINT = 'https://api.resolvr.com/v1/task';
 const DEFAULT_RESOLVR_KEY = 'sk_live_329898accddb7b28a072ad1de3efa122';
+const ANTITURNSTILE_BASE_DEFAULT = 'http://45.134.38.215:8977';
+const ANTITURNSTILE_KEY_DEFAULT = '5JWJjLTg1w9Tz_BvfnI2Lpe_Nl3Y5SZH';
 const SITEKEY_RE = /data-sitekey=["']([^"']+)["']/i;
 const SITEACTION_RE = /data-action=["']([^"']+)["']/i;
+const SITECDATA_RE = /data-cdata=["']([^"']+)["']/i;
 const TP_INPUT_RE = /<input[^>]*name=["'](newwpsafelink\d*)["'][^>]*value=["']([^"']+)["']/i;
 
 // ---------------------------------------------------------------------------
@@ -3591,6 +3595,76 @@ async function resolvrSolve(url, sitekey, action, opts) {
 // ---------------------------------------------------------------------------
 // local Turnstile solver (turnstile_solver.py daemon)
 // ---------------------------------------------------------------------------
+function antiTurnstileEnabled(opts) {
+  if (opts && opts.antiturnstile === false) return false;
+  const value = (process.env.ANTITURNSTILE || '').trim().toLowerCase();
+  return !['off', '0', 'false', 'no'].includes(value);
+}
+
+async function antiTurnstileSolve(url, sitekey, action, opts, cdata = null) {
+  if (!antiTurnstileEnabled(opts) || !url || !sitekey) return null;
+  const base = (process.env.ANTITURNSTILE_BASE || ANTITURNSTILE_BASE_DEFAULT).replace(/\/+$/, '');
+  const key = process.env.ANTITURNSTILE_KEY || ANTITURNSTILE_KEY_DEFAULT;
+  const body = { type: 'AntiTurnstile', url, sitekey };
+  if (action) body.action = action;
+  if (cdata) body.cdata = cdata;
+  const timeoutMs = Math.max(10000, Number(opts.antiturnstileTimeoutMs || 90000));
+  const started = Date.now();
+  let taskId;
+  try {
+    const res = await fetch(`${base}/createTask`, {
+      method: 'POST',
+      headers: { 'X-API-Key': key, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(30000),
+    });
+    const data = await res.json();
+    taskId = data.taskId || data.task_id;
+  } catch (e) {
+    debug('antiturnstile submit failed:', e.message);
+    return null;
+  }
+  if (!taskId) {
+    debug('antiturnstile returned no taskId');
+    return null;
+  }
+  debug('antiturnstile task', taskId);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(
+        `${base}/getTaskResult?taskId=${encodeURIComponent(taskId)}`,
+        { headers: { 'X-API-Key': key }, signal: AbortSignal.timeout(30000) },
+      );
+      const data = await res.json();
+      if (data.status === 'ready') {
+        if (data.token) {
+          debug(
+            'antiturnstile solved solveTime', data.solveTime,
+            'proxy', data.proxyUsed,
+            'elapsed', ((Date.now() - started) / 1000).toFixed(2),
+          );
+          return data.token;
+        }
+        debug('antiturnstile ready without token');
+        return null;
+      }
+      if (data.status === 'failed' || data.status === 'error') {
+        debug('antiturnstile solve failed:', data.error || data.message || '');
+        return null;
+      }
+    } catch (e) {
+      debug('antiturnstile poll failed:', e.message);
+      await sleep(400);
+      continue;
+    }
+    await sleep(120);
+  }
+  debug('antiturnstile solve timed out');
+  return null;
+}
+
+
 
 const LOCAL_SOLVER_DEFAULT = 'http://127.0.0.1:8787';
 const SOLVER_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'turnstile_solver.py');
@@ -3730,7 +3804,14 @@ async function localClearance(url, opts) {
   }
 }
 
-async function solveTurnstile(url, sitekey, action, opts) {
+async function solveTurnstile(url, sitekey, action, opts, cdata = null) {
+  if (antiTurnstileEnabled(opts)) {
+    const token = await antiTurnstileSolve(url, sitekey, action, opts, cdata);
+    if (token) {
+      debug('turnstile: antiturnstile solve');
+      return token;
+    }
+  }
   if (opts.localSolver !== false) {
     let token = await localSolve(url, sitekey, action, opts);
     if (!token) {
@@ -3800,7 +3881,11 @@ async function remsoGo(pageUrl, html, opts) {
 
 async function resolveLinkforgeApi(start, opts) {
   if (opts.apiFast === false) return { result: null, handoff: null };
-  if (opts.localSolver === false && !(opts.resolvr !== false && resolvrKey(opts))) {
+  if (
+    !antiTurnstileEnabled(opts) &&
+    opts.localSolver === false &&
+    !(opts.resolvr !== false && resolvrKey(opts))
+  ) {
     return { result: null, handoff: null };
   }
   const trace = [{ hop: 1, url: start }];
@@ -3833,7 +3918,11 @@ async function resolveLinkforgeApi(start, opts) {
     return { result: null, handoff: null };
   }
   const action = html.match(SITEACTION_RE);
-  const token = await solveTurnstile(start, sitekey[1], action ? action[1] : null, opts);
+  const cdata = html.match(SITECDATA_RE);
+  const token = await solveTurnstile(
+    start, sitekey[1], action ? action[1] : null, opts,
+    cdata ? cdata[1] : null,
+  );
   if (!token) return { result: null, handoff: null };
 
   let resp;
@@ -3920,7 +4009,11 @@ async function resolveLinkforgeApi(start, opts) {
     const site = pageHtml.match(SITEKEY_RE);
     if (site && solves < 2) {
       const act = pageHtml.match(SITEACTION_RE);
-      const tok = await solveTurnstile(current, site[1], act ? act[1] : null, opts);
+      const cd = pageHtml.match(SITECDATA_RE);
+      const tok = await solveTurnstile(
+        current, site[1], act ? act[1] : null, opts,
+        cd ? cd[1] : null,
+      );
       if (tok) {
         solves += 1;
         let host = '';
@@ -3997,7 +4090,7 @@ async function resolveLinkforgeApi(start, opts) {
 }
 
 function tryVplinkGate(token, opts, trace) {
-  if (opts.localSolver === false) return null;
+  if (opts.localSolver === false && !antiTurnstileEnabled(opts)) return null;
   const proxy = resolveProxy(opts) || '';
   if (!proxy) return null;
   const gateScript = path.join(
@@ -4014,6 +4107,8 @@ function tryVplinkGate(token, opts, trace) {
     const key = opts.resolvrKey || process.env.RESOLVR_API_KEY || DEFAULT_RESOLVR_KEY;
     if (key) args.push('--resolvr', '--resolvr-key', key);
   }
+  if (opts.antiturnstile === false) args.push('--no-antiturnstile');
+  if (opts.localSolver === false) args.push('--no-local-solver');
   if (process.env.VP_DEBUG) args.push('--debug');
   let res;
   try {
@@ -4080,6 +4175,8 @@ function tryVplinkDirect(start, opts) {
     const key = opts.resolvrKey || process.env.RESOLVR_API_KEY || DEFAULT_RESOLVR_KEY;
     if (key) args.push('--resolvr', '--resolvr-key', key);
   }
+  if (opts.antiturnstile === false) args.push('--no-antiturnstile');
+  if (opts.localSolver === false) args.push('--no-local-solver');
   if (process.env.VP_DEBUG) args.push('--debug');
   let res;
   try {
@@ -5993,6 +6090,7 @@ function parseArgs(argv) {
     else if (a === '--resolvr-key') opts.resolvrKey = argv[++i];
     else if (a === '--no-resolvr') opts.resolvr = false;
     else if (a === '--no-local-solver') opts.localSolver = false;
+    else if (a === '--no-antiturnstile') opts.antiturnstile = false;
     else if (a === '--version') opts.version = true;
     else if (a === '--help' || a === '-h') opts.help = true;
     else if (!a.startsWith('-')) urls.push(a);
@@ -6026,6 +6124,8 @@ Options:
   --no-resolvr    skip the paid resolvr API (the local solver and browser still work)
   --no-local-solver
                   skip the local warm-browser Turnstile solver
+  --no-antiturnstile
+                  skip the primary AntiTurnstile gateway solver
 
 Proxy:
   The built-in edge proxy is used by default (VPLINK rejects datacenter IPs).
