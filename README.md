@@ -26,10 +26,13 @@ Two HTTP requests, typically 2–5 seconds:
    ```
 
 The article, its 30s+ countdown, `learn_more.php`, and the Cloudflare/Turnstile
-protected `/links/go` endpoint are all unnecessary. The article timer is
-client-side ad exposure only; the open page appears immediately after the two
-requests above. If the default edge exit shows `VPN Detected`, the fast path
-retries the sibling bringyour edges with a fresh jar before falling back.
+protected `/links/go` endpoint are all unnecessary when VPLINK serves the open
+page right away. If the alias is still inside VPLINK's newer session cooldown
+(direct links such as `https://vplink.in/2ce1U3` return the "Please Wait..
+Opening Link" page for roughly two minutes), the fast path misses and both
+resolvers fall through to the shared gate helper below. If the default edge
+exit shows `VPN Detected`, the fast path retries the sibling bringyour edges
+with a fresh jar before falling back.
 
 Boundary conditions (tested):
 
@@ -292,25 +295,39 @@ returns `/finish`'s "Almost there" recovery page because the alias gate token
 was never activated. Both resolvers call the shared `vplink_gate.py` helper for
 this flow. It pins every request to one bringyour exit IP and:
 
-1. walks the freeshare root rotation (`arolinks` -> reload with `tg_gate_*`
-   cookies cleared -> `vplink.in/<alias>`) and the VPLINK article gate to the
-   open page;
-2. waits out the alias-session cooldown (~112s, measured from the first alias
-   request), refreshes the open page near release for a fresh signed
-   `arolinks_sec_token`, and solves the page's Turnstile action/cData. With
-   Resolvr enabled (default) this uses the Resolvr API with the same proxy and
-   at most 2 attempts; with `--no-resolvr` it uses the local browser over a
-   local CONNECT proxy pinned to the same exit;
+1. opens the `vplink.in/<alias>` session (walking the freeshare root rotation
+   first for LinkForge tokens), primes the gate cookies (`refrer` scoped to
+   `/links/go` and `gt`) with the partner's derived `learn_more.php` Referer,
+   waits out the alias-session cooldown (~118s measured from the first alias
+   request) while keeping the pinned edge connection alive, then requests the
+   alias with that gate `Referer` to get the open page. Direct
+   `vplink.in/<code>` links use this same gate session after the fast path
+   misses;
+2. solves the page's Turnstile action/cData (these widget parameters stay
+   stable for the alias session), then reloads the open page for a fresh signed
+   `arolinks_sec_token` and waits out the page/server freshness delay (~16s)
+   before submitting; with `--no-resolvr` this uses the local browser over a
+   TLS-intercepting local proxy pinned to the same exit, while Resolvr enabled
+   (default) uses the Resolvr API for at most 2 attempts (passing a custom
+   plain-HTTP proxy through when configured);
 3. submits the form to `/links/go` with `Content-Type:
    application/x-www-form-urlencoded; charset=UTF-8`, `_csrfToken`,
    `ad_form_data`, `arolinks_sec_token`, and the fresh
-   `cf-turnstile-response` token;
+   `cf-turnstile-response` token, sending the same `ab=2` and `PHPREFS=full`
+   cookies the page JS sets before submitting;
 4. follows the returned `redirect.php?tok=...` (using the trailing-slash
    `/redirect.php/` route to avoid Cloudflare's literal-path WAF challenge) to
    the freeshare `/finish?t=...` hand-off, waits briefly for the finish token
    to mature, and requests `/finish` with the same pinned exit and freeshare
-   cookies. A final 302 to `telegram.me/<bot>?start=<payload>` is the only
-   success result.
+   cookies. If `/finish` returns the "Almost there" recovery page, the helper
+   follows its `recover=1` link; a recovered `vplink.in/<alias>` goes back
+   through the same gate with its own cooldown. A final 302 to
+   `t.me` / `telegram.me` / `telegram.dog` `<bot>?start=<payload>` hand-off is
+   the only success result.
+
+Long cooldown/solver waits print labeled progress lines to stderr (for both
+CLIs and libraries), while `--json` keeps stdout as clean JSON. The Node helper
+allows up to 10 minutes for a multi-alias gate chain.
 
 The pinned helper is invoked by both Python (`import vplink_gate`) and Node
 (`tryVplinkGate` spawns `python3 vplink_gate.py`), so CLI and library results

@@ -98,7 +98,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("resolve_vplink.py requires the 'requests' package: pip install requests")
 
-VERSION = "1.8.19"
+VERSION = "1.8.20"
 
 # Built-in residential/edge proxy (VPLINK blocks datacenter IPs with
 # "VPN Detected"). Override with --proxy or the proxy= option.
@@ -256,8 +256,9 @@ def _timeout(opts: dict):
     return (min(10.0, opts["timeout"]), opts["timeout"])
 
 
-def fetch_page(url: str, referer: str, opts: dict) -> dict:
+def fetch_page(url: str, referer: str, opts: dict, session=None) -> dict:
     last_err = None
+    requester = session or requests
     proxies = _proxy_map(opts)
     for attempt in range(opts["retry_5xx"] + 1):
         try:
@@ -273,7 +274,7 @@ def fetch_page(url: str, referer: str, opts: dict) -> dict:
                 headers["Referer"] = referer
             if jar:
                 headers["Cookie"] = cookie_header()
-            resp = requests.get(
+            resp = requester.get(
                 url,
                 headers=headers,
                 proxies=proxies,
@@ -1162,6 +1163,10 @@ def _bypasser_wait_completion(session, opts: dict, post_started: float, ping_url
     if not opts.get("auto_wait", True):
         return
     target = post_started + BYPASSER_COMPLETION_AGE_S
+    remaining = target - time.time()
+    if remaining > 5:
+        print(f"[vp] bypasser: waiting {int(remaining)}s for completion gate...",
+              file=sys.stderr, flush=True)
     while True:
         remaining = target - time.time()
         if remaining <= 0:
@@ -5134,6 +5139,66 @@ def _try_vplink_gate(token: str, opts: dict, trace: list[dict]):
     return None
 
 
+def _try_vplink_direct(start: str, opts: dict):
+    if opts.get("proxy") == "":
+        return None
+    try:
+        import vplink_gate
+    except Exception as e:
+        debug("vplink gate module unavailable:", str(e))
+        return None
+    proxy = opts.get("proxy")
+    if proxy is None:
+        proxy = HARDCODED_PROXY
+    if not proxy:
+        return None
+    resolvr_key = ""
+    use_resolvr = False
+    if opts.get("resolvr", True):
+        resolvr_key = _resolvr_key(opts) or ""
+        use_resolvr = bool(resolvr_key)
+    try:
+        res = vplink_gate.resolve_vplink_direct(
+            start,
+            proxy,
+            debug=DEBUG,
+            debug_fn=(debug if DEBUG else None),
+            timeout=float(opts.get("timeout", 20.0)),
+            use_resolvr=use_resolvr,
+            resolvr_key=resolvr_key,
+        )
+    except Exception as e:
+        debug("vplink direct gate failed:", str(e))
+        return None
+    if not res:
+        return None
+    urls = res.get("trace") or [start]
+    trace = [{"hop": i + 1, "url": u} for i, u in enumerate(urls)]
+    if res.get("ok") and res.get("url"):
+        final = res["url"]
+        out = {
+            "ok": True,
+            "url": final,
+            "via": res.get("via", "vplink-gate"),
+            "steps": len(trace),
+            "trace": trace,
+        }
+        payload = _telegram_start(final)
+        if payload:
+            out["start"] = payload
+        return out
+    if res.get("handled"):
+        return {
+            "ok": False,
+            "url": None,
+            "steps": len(trace),
+            "trace": trace,
+            "error": "vplink gate did not return a per-code destination: "
+                     + str(res.get("error") or "unknown error"),
+        }
+    return None
+
+
 def _resolve_linkforge(start: str, opts: dict) -> dict:
     trace: list[dict] = [{"hop": 1, "url": start}]
 
@@ -5446,6 +5511,16 @@ def _resolve_vplink_impl(input_url: str, options: dict | None = None) -> dict:
                 "trace": fast["trace"],
             }
         debug("fast path missed; falling back to full chain")
+        clear_jar()
+
+    try:
+        _host = (urlparse(start).hostname or "").lower()
+    except Exception:
+        _host = ""
+    if _host == "vplink.in" or _host.endswith(".vplink.in"):
+        direct = _try_vplink_direct(start, opts)
+        if direct is not None:
+            return direct
         clear_jar()
 
     return _resolve_slow(start, opts)

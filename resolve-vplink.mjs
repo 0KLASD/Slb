@@ -78,7 +78,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
-const VERSION = '1.8.19';
+const VERSION = '1.8.20';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -1483,8 +1483,14 @@ function createBypasserHttpSession(opts, baseUrl) {
 async function bypasserWaitCompletion(session, opts, postStarted, pingUrl) {
   if (opts.autoWait === false) return;
   const target = postStarted + BYPASSER_COMPLETION_AGE_MS;
+  let remaining = target - Date.now();
+  if (remaining > 5000) {
+    process.stderr.write(
+      `[vp] bypasser: waiting ${Math.floor(remaining / 1000)}s for completion gate...\n`,
+    );
+  }
   while (true) {
-    const remaining = target - Date.now();
+    remaining = target - Date.now();
     if (remaining <= 0) return;
     await sleep(Math.min(20000, remaining));
     if (Date.now() >= target) return;
@@ -4013,7 +4019,7 @@ function tryVplinkGate(token, opts, trace) {
   try {
     res = spawnSync('python3', args, {
       encoding: 'utf8',
-      timeout: 420000,
+      timeout: 600000,
       maxBuffer: 4 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'inherit'],
     });
@@ -4043,6 +4049,80 @@ function tryVplinkGate(token, opts, trace) {
     for (const u of data.trace || []) {
       trace.push({ hop: trace.length + 1, url: u });
     }
+    return {
+      ok: false,
+      url: null,
+      steps: trace.length,
+      trace,
+      error:
+        'vplink gate did not return a per-code destination: ' +
+        String(data.error || 'unknown error'),
+    };
+  }
+  return null;
+}
+
+function tryVplinkDirect(start, opts) {
+  const proxy = resolveProxy(opts) || '';
+  if (!proxy) return null;
+  const gateScript = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    'vplink_gate.py',
+  );
+  const args = [
+    gateScript,
+    start,
+    '--direct',
+    '--proxy', proxy,
+    '--timeout', String(Number(opts.timeoutMs || 20000) / 1000),
+  ];
+  if (opts.resolvr !== false) {
+    const key = opts.resolvrKey || process.env.RESOLVR_API_KEY || DEFAULT_RESOLVR_KEY;
+    if (key) args.push('--resolvr', '--resolvr-key', key);
+  }
+  if (process.env.VP_DEBUG) args.push('--debug');
+  let res;
+  try {
+    res = spawnSync('python3', args, {
+      encoding: 'utf8',
+      timeout: 600000,
+      maxBuffer: 4 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+  } catch (e) {
+    debug('vplink direct gate spawn failed:', e.message);
+    return null;
+  }
+  if (res.error || (res.status === null && !res.stdout)) {
+    if (res.error) debug('vplink direct gate error:', res.error.message);
+    return null;
+  }
+  let data = null;
+  try {
+    const lines = (res.stdout || '').trim().split(/\r?\n/).filter(Boolean);
+    data = JSON.parse(lines[lines.length - 1] || '{}');
+  } catch (e) {
+    debug('vplink direct gate returned invalid output:', (res.stdout || '').slice(0, 120));
+    return null;
+  }
+  const trace = (data.trace && data.trace.length ? data.trace : [start]).map(
+    (u, i) => ({ hop: i + 1, url: u }),
+  );
+  if (data.ok && data.url) {
+    const out = {
+      ok: true,
+      url: data.url,
+      via: data.via || 'vplink-gate',
+      steps: trace.length,
+      trace,
+    };
+    try {
+      const st = new URL(data.url).searchParams.get('start');
+      if (st) out.start = st;
+    } catch {}
+    return out;
+  }
+  if (data.handled) {
     return {
       ok: false,
       url: null,
@@ -5657,6 +5737,15 @@ async function resolveVplinkImpl(inputUrl, options = {}) {
     debug('fast path missed; falling back to full chain');
     jar.clear();
   }
+
+  try {
+    const directHost = new URL(start).hostname.toLowerCase();
+    if (directHost === 'vplink.in' || directHost.endsWith('.vplink.in')) {
+      const direct = tryVplinkDirect(start, opts);
+      if (direct) return direct;
+      jar.clear();
+    }
+  } catch {}
 
   const alias = aliasOf(start);
   const trace = [];

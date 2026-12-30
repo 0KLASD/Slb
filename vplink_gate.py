@@ -33,6 +33,7 @@ import re
 import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -57,12 +58,14 @@ VPLINK_HOST = "vplink.in"
 # The worker checks how old the alias session/signature is.  Measured runs
 # reject at ~100s and succeed at 105-110s; leave a little clock headroom.
 COOLDOWN_S = 112.0
+DIRECT_OPEN_COOLDOWN_S = 118.0
 FRESH_PAGE_AGE_S = 96.0
-MIN_TOKEN_AGE_S = 11.0
+MIN_TOKEN_AGE_S = 16.0
 SOLVER_TIMEOUT_S = 40.0
 SOLVER_ATTEMPTS_RESOLVR = 2
-TOTAL_DEADLINE_S = 360.0
+TOTAL_DEADLINE_S = 540.0
 RESOLVR_ENDPOINT = "https://api.resolvr.com/v1/task"
+TELEGRAM_DEST_RE = re.compile(r"^https?://(?:t\.me|telegram\.(?:me|dog))/", re.I)
 
 
 def _log(enabled: bool, debug_fn, *args):
@@ -178,11 +181,11 @@ class EdgeProxy:
 
 
 class _Stream:
-    def __init__(self, sock, target_host: str):
+    def __init__(self, sock, target_host: str, wrapped: bool = False):
         self.outer = sock
         self.target_host = target_host
         self.sock = sock
-        self._wrapped = False
+        self._wrapped = wrapped
         self.buf = b""
 
     def _ensure_tls(self):
@@ -218,6 +221,22 @@ class _Stream:
             self.buf += self._recv()
         out, self.buf = self.buf[:n], self.buf[n:]
         return out
+
+    def _read_chunked_raw(self) -> bytes:
+        raw = b""
+        while True:
+            line = self._read_until(b"\r\n")
+            raw += line
+            size = int(line.split(b";", 1)[0].strip(), 16)
+            if size == 0:
+                while True:
+                    tail = self._read_until(b"\r\n")
+                    raw += tail
+                    if tail == b"\r\n":
+                        break
+                return raw
+            raw += self._read_exact(size)
+            raw += self._read_exact(2)
 
     def _read_chunked(self) -> bytes:
         out = b""
@@ -266,6 +285,33 @@ class _Stream:
             except EOFError:
                 pass
         return status, hdrs, setc, body
+
+    def read_response_raw(self, method: str = "GET"):
+        """Return (status, headers, raw_head, raw_body) for pass-through."""
+        head = self._read_until(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        status = int(lines[0].split()[1])
+        hdrs = {}
+        for line in lines[1:]:
+            if b":" not in line:
+                continue
+            k, v = line.split(b":", 1)
+            hdrs[k.strip().decode("latin1").lower()] = v.strip().decode("latin1")
+        if method.upper() == "HEAD" or status in (204, 304):
+            body = b""
+        elif "chunked" in hdrs.get("transfer-encoding", "").lower():
+            body = self._read_chunked_raw()
+        elif "content-length" in hdrs:
+            body = self._read_exact(int(hdrs["content-length"]))
+        else:
+            body = self.buf
+            self.buf = b""
+            try:
+                while True:
+                    body += self._recv()
+            except EOFError:
+                pass
+        return status, hdrs, head, body
 
     def close(self):
         try:
@@ -418,16 +464,37 @@ class PinnedClient:
 # ---------------------------------------------------------------------------
 
 class _LocalProxyServer:
-    """CONNECT proxy for one Chromium process, forwarding via the edge."""
+    """CONNECT proxy for one Chromium process, forwarding via the edge.
 
-    def __init__(self, edge: EdgeProxy):
+    TLS from the browser is terminated locally (Chromium is launched with
+    --ignore-certificate-errors) so each upstream request can be carried over
+    a tunnel pinned to the same exit IP as the VPLINK gate session.
+    """
+
+    def __init__(self, edge: EdgeProxy, target_ip: str = "",
+                 cert_path: str = "", key_path: str = ""):
         self.edge = edge
+        self.target_ip = target_ip
+        self.cert_path = cert_path
+        self.key_path = key_path
         self.server = None
         self.thread = None
         self.port = 0
+        self._host_mu = threading.Lock()
+        self._host_locks = {}
+        self._upstreams = {}
+
+    def _host_lock(self, host: str):
+        with self._host_mu:
+            lock = self._host_locks.get(host)
+            if lock is None:
+                lock = threading.Lock()
+                self._host_locks[host] = lock
+            return lock
 
     def _handle(self, client):
         up = None
+        tls = None
         try:
             buf = b""
             while b"\r\n\r\n" not in buf:
@@ -454,15 +521,90 @@ class _LocalProxyServer:
             )
             if not allowed:
                 return
+            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            if self.target_ip:
+                sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                sctx.load_cert_chain(self.cert_path, self.key_path)
+                sctx.set_alpn_protocols(["http/1.1"])
+                tls = sctx.wrap_socket(client, server_side=True)
+                cst = _Stream(tls, host_l, wrapped=True)
+                host_lock = self._host_lock(host_l)
+                while True:
+                    try:
+                        rhead = cst._read_until(b"\r\n\r\n")
+                    except Exception:
+                        break
+                    rlines = rhead.split(b"\r\n")
+                    try:
+                        rm, rt, _ = rlines[0].decode("latin1").split(" ", 2)
+                    except Exception:
+                        break
+                    rhdr = {}
+                    for line in rlines[1:]:
+                        if b":" in line:
+                            k, v = line.split(b":", 1)
+                            rhdr[k.strip().decode("latin1").lower()] = v.strip()
+                    body = b""
+                    if "transfer-encoding" in rhdr and b"chunked" in rhdr["transfer-encoding"].lower():
+                        body = cst._read_chunked_raw()
+                    elif "content-length" in rhdr:
+                        body = cst._read_exact(int(rhdr["content-length"]))
+                    reqraw = rhead + body
+                    if os.environ.get("VP_DEBUG"):
+                        print("[local-proxy]", host_l, rm, rt[:120], "len", len(body), file=sys.stderr, flush=True)
+                    resp_data = None
+                    close_up = False
+                    with host_lock:
+                        upstream = self._upstreams.get(host_l)
+                        if upstream is None:
+                            upstream = self.edge.open_pinned(
+                                host_l, self.target_ip, max_tries=12, connect_timeout=5.0,
+                            )
+                            if upstream is None:
+                                tls.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                                break
+                            self._upstreams[host_l] = upstream
+                        try:
+                            upstream.sendall(reqraw)
+                            status, uhdr, raw_head, raw_body = upstream.read_response_raw(rm)
+                        except Exception:
+                            try:
+                                upstream.close()
+                            except Exception:
+                                pass
+                            self._upstreams.pop(host_l, None)
+                            upstream = self.edge.open_pinned(
+                                host_l, self.target_ip, max_tries=12, connect_timeout=5.0,
+                            )
+                            if upstream is None:
+                                break
+                            self._upstreams[host_l] = upstream
+                            upstream.sendall(reqraw)
+                            status, uhdr, raw_head, raw_body = upstream.read_response_raw(rm)
+                        resp_data = raw_head + raw_body
+                        close_up = str(uhdr.get("connection", "")).lower() == "close"
+                        if close_up:
+                            try:
+                                upstream.close()
+                            except Exception:
+                                pass
+                            self._upstreams.pop(host_l, None)
+                    if os.environ.get("VP_DEBUG"):
+                        print("[local-proxy] resp", host_l, status, "body", len(raw_body), file=sys.stderr, flush=True)
+                    tls.sendall(resp_data)
+                    close_cli = str(rhdr.get("connection", b"").decode("latin1")).lower() == "close"
+                    if close_up or close_cli:
+                        break
+                return
+            # Fallback when no pinned target is given: raw relay.
             try:
                 up = self.edge.open_tunnel(host_l, port, connect_timeout=8.0)
-                upstream = up.outer
+                upstream_sock = up.outer
             except Exception:
                 return
-            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             if rest:
                 try:
-                    upstream.sendall(rest)
+                    upstream_sock.sendall(rest)
                 except Exception:
                     return
 
@@ -485,13 +627,22 @@ class _LocalProxyServer:
                     except Exception:
                         pass
 
-            t1 = threading.Thread(target=relay, args=(client, upstream), daemon=True)
-            t2 = threading.Thread(target=relay, args=(upstream, client), daemon=True)
+            t1 = threading.Thread(target=relay, args=(client, upstream_sock), daemon=True)
+            t2 = threading.Thread(target=relay, args=(upstream_sock, client), daemon=True)
             t1.start()
             t2.start()
             t1.join()
             t2.join()
+        except Exception as e:
+            if os.environ.get("VP_DEBUG"):
+                print("[local-proxy] error", type(e).__name__, str(e)[:120],
+                      file=sys.stderr, flush=True)
         finally:
+            try:
+                if tls is not None:
+                    tls.close()
+            except Exception:
+                pass
             try:
                 if up is not None:
                     up.outer.close()
@@ -522,6 +673,12 @@ class _LocalProxyServer:
         return self.port
 
     def close(self):
+        for up in list(self._upstreams.values()):
+            try:
+                up.close()
+            except Exception:
+                pass
+        self._upstreams.clear()
         try:
             if self.server:
                 self.server.shutdown()
@@ -600,7 +757,6 @@ def solve_resolvr(edge: EdgeProxy, origin_url: str, page: dict, key: str,
     payload = {
         "type": "cloudflare_turnstile",
         "url": origin_url,
-        "proxy": edge.url,
         "params": {
             "sitekey": page["sitekey"],
             "data": {
@@ -609,12 +765,25 @@ def solve_resolvr(edge: EdgeProxy, origin_url: str, page: dict, key: str,
             },
         },
     }
+    # Resolvr cannot reach the built-in HTTPS bringyour proxy; let it solve
+    # from its own exit there. Plain HTTP proxies (e.g. custom residential
+    # tunnels) are passed through so the token comes from the pinned exit.
+    if edge.url.lower().startswith("http://"):
+        payload["proxy"] = edge.url
     headers = {"Authorization": f"Bearer {key}"}
     try:
         submitted = requests.post(
             RESOLVR_ENDPOINT, json=payload, headers=headers,
             timeout=max(15.0, min(timeout, 30.0)),
         )
+        if submitted.status_code >= 400 and "proxy" in payload:
+            _log(debug, debug_fn, "resolvr proxy rejected; retrying without proxy",
+                 submitted.text[:100])
+            payload.pop("proxy", None)
+            submitted = requests.post(
+                RESOLVR_ENDPOINT, json=payload, headers=headers,
+                timeout=max(15.0, min(timeout, 30.0)),
+            )
         submitted.raise_for_status()
         data = submitted.json()
         task_id = data.get("task_id")
@@ -654,7 +823,8 @@ def solve_resolvr(edge: EdgeProxy, origin_url: str, page: dict, key: str,
 
 
 def solve_turnstile(edge: EdgeProxy, origin_url: str, page: dict,
-                    debug: bool, debug_fn, timeout: float = SOLVER_TIMEOUT_S):
+                    debug: bool, debug_fn, timeout: float = SOLVER_TIMEOUT_S,
+                    target_ip: str = ""):
     try:
         from patchright.sync_api import sync_playwright
     except Exception as e:
@@ -682,23 +852,41 @@ def solve_turnstile(edge: EdgeProxy, origin_url: str, page: dict,
         env.pop(k, None)
     args = [a for a in ts.CHROME_ARGS if a != "--no-proxy-server"]
     args += ["--ignore-certificate-errors"]
-    local_proxy = _LocalProxyServer(edge)
-    port = local_proxy.start()
     profile = tempfile.mkdtemp(prefix="vplink-gate-")
+    cert_dir = tempfile.mkdtemp(prefix="vplink-gate-cert-") if target_ip else ""
+    cert_path = os.path.join(cert_dir, "mitm_cert.pem") if cert_dir else ""
+    key_path = os.path.join(cert_dir, "mitm_key.pem") if cert_dir else ""
+    if target_ip:
+        try:
+            subprocess.run(
+                [
+                    "openssl", "req", "-x509", "-newkey", "rsa:2048",
+                    "-keyout", key_path, "-out", cert_path, "-days", "2",
+                    "-nodes", "-subj", "/CN=vplink.in",
+                    "-addext", (
+                        "subjectAltName=DNS:vplink.in,DNS:*.vplink.in,"
+                        "DNS:challenges.cloudflare.com,"
+                        "DNS:*.challenges.cloudflare.com,"
+                        "DNS:cloudflarecaptcha.com,DNS:*.cloudflarecaptcha.com"
+                    ),
+                ],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except Exception as e:
+            shutil.rmtree(profile, ignore_errors=True)
+            if cert_dir:
+                shutil.rmtree(cert_dir, ignore_errors=True)
+            _log(debug, debug_fn, "solver cert generation failed:", str(e)[:120])
+            return None
+    local_proxy = _LocalProxyServer(
+        edge, target_ip=target_ip, cert_path=cert_path, key_path=key_path,
+    )
+    port = local_proxy.start()
     token = None
     cookies_out = []
-    proxy_ip = ''
-    try:
-        if requests is not None:
-            tr = requests.get(
-                "https://vplink.in/cdn-cgi/trace",
-                proxies={"http": f"http://127.0.0.1:{port}", "https": f"http://127.0.0.1:{port}"},
-                timeout=10,
-            ).text
-            mip = re.search(r"^ip=(.+)$", tr, re.M)
-            proxy_ip = mip.group(1).strip() if mip else ""
-    except Exception:
-        pass
+    # The MITM proxy pins every upstream tunnel to target_ip, so the browser
+    # exit is the pinned session IP by construction.
+    proxy_ip = target_ip
     _log(debug, debug_fn, "solver proxy exit", proxy_ip or "unknown")
     try:
         sitekey = page["sitekey"]
@@ -778,6 +966,8 @@ window.aroTsLoad=function(){{
         _log(debug, debug_fn, "turnstile solve error:", str(e)[:160])
     finally:
         shutil.rmtree(profile, ignore_errors=True)
+        if cert_dir:
+            shutil.rmtree(cert_dir, ignore_errors=True)
         try:
             local_proxy.close()
         except Exception:
@@ -985,17 +1175,143 @@ def resolve_linkforge_token(token: str, proxy_url: str = "", debug: bool = False
             "error": last_error, "trace": trace}
 
 
+def _open_alias_page(cli: PinnedClient, alias_url: str, debug: bool, debug_fn,
+                    trace: list, deadline: float | None = None):
+    """Open a VPLINK alias page after its session cooldown.
+
+    The first alias request shows a "Please Wait.. Opening Link" page that
+    points at a partner gate.  The go-link open page is only served once the
+    alias session is old enough, so wait out the cooldown while keeping the
+    pinned edge connection alive, then request the alias with the partner gate
+    as Referer.
+    """
+    if not trace or trace[-1] != alias_url:
+        trace.append(alias_url)
+    t_alias = time.time()
+    headers = {
+        "User-Agent": UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    st, rh, setc, txt = cli.request("GET", alias_url, headers=headers)
+    _log(debug, debug_fn, "gate alias", alias_url[:100], st, len(txt))
+    if st != 200:
+        raise GateError(f"vplink alias HTTP {st}")
+    low = (txt or "").lower()
+    if "vpn detected" in low or "just a moment" in low:
+        raise GateError("vplink gate blocked on this edge exit")
+    parsed = parse_gate_page(txt) if "go-link" in txt else None
+    if parsed:
+        return parsed, alias_url, f"https://{VPLINK_HOST}/", t_alias
+    m = META_RE.search(txt)
+    if not m:
+        raise GateError("vplink opening page had no gate redirect")
+    gate_url = urllib.parse.urljoin(alias_url, m.group(1).replace("\\/", "/"))
+    # VPLINK records the accepted partner referer in the refrer/gt cookies
+    # (refrer is scoped to /links/go).  The real gate chain ends at the
+    # partner's learn_more.php hop, so prime those cookies with that referer
+    # before waiting; /links/go rejects the form with {"url":"#"} otherwise.
+    gp = urllib.parse.urlsplit(gate_url)
+    seg = (gp.path or "/").strip("/").split("/")[0]
+    learn_path = f"/{seg}/learn_more.php" if seg else "/learn_more.php"
+    learn_url = f"{gp.scheme or 'https'}://{gp.netloc}{learn_path}"
+    try:
+        cli.request(
+            "GET", alias_url,
+            headers={
+                "User-Agent": UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Referer": learn_url,
+            },
+        )
+    except Exception:
+        pass
+    gate_url = learn_url
+    _log(debug, debug_fn, "gate referer primed", learn_url[:120])
+    remaining = t_alias + DIRECT_OPEN_COOLDOWN_S - time.time()
+    if remaining > 5:
+        print(
+            f"[vp] vplink: waiting {int(remaining)}s for alias cooldown...",
+            file=sys.stderr, flush=True,
+        )
+    target = time.time() + max(0.0, remaining)
+    while True:
+        left = target - time.time()
+        if left <= 0:
+            break
+        if deadline is not None and time.time() >= deadline:
+            raise GateError("vplink gate deadline reached")
+        step = min(20.0, left)
+        if deadline is not None:
+            step = min(step, max(0.1, deadline - time.time()))
+        time.sleep(step)
+        if time.time() >= target:
+            break
+        try:
+            cli.request(
+                "GET", f"https://{VPLINK_HOST}/cdn-cgi/speculation",
+                headers={"Accept": "text/event-stream"},
+            )
+        except Exception:
+            pass
+    last_st = None
+    for attempt in range(12):
+        if deadline is not None and time.time() >= deadline:
+            raise GateError("vplink gate deadline reached")
+        st2, rh2, setc2, txt2 = cli.request(
+            "GET", alias_url,
+            headers={
+                "User-Agent": UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Referer": gate_url,
+            },
+        )
+        last_st = st2
+        _log(debug, debug_fn, "gate open fetch", st2, len(txt2 or ""),
+             "attempt", attempt + 1, "age", round(time.time() - t_alias, 1))
+        if st2 == 200:
+            low2 = (txt2 or "").lower()
+            if "vpn detected" in low2 or "just a moment" in low2:
+                raise GateError("vplink open page blocked on this edge exit")
+            if "go-link" in txt2:
+                parsed = parse_gate_page(txt2)
+                if not parsed:
+                    raise GateError("vplink open page had no go-link payload")
+                return parsed, alias_url, gate_url, t_alias
+        # Still early or transient; keep the pinned connection alive and retry.
+        time.sleep(2.0)
+        try:
+            cli.request(
+                "GET", f"https://{VPLINK_HOST}/cdn-cgi/speculation",
+                headers={"Accept": "text/event-stream"},
+            )
+        except Exception:
+            pass
+    raise GateError(
+        f"vplink open page was not ready (last HTTP {last_st})"
+    )
+
+
 def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_fn,
                           trace: list, depth: int = 0,
                           deadline: float | None = None,
                           use_resolvr: bool = False,
-                          resolvr_key: str = "") -> dict:
+                          resolvr_key: str = "",
+                          pre_open=None,
+                          t_alias_override: float | None = None) -> dict:
     if deadline is not None and time.time() > deadline:
         raise GateError("vplink gate deadline reached")
     edge = cli.proxy
     target = cli.target_ip
-    t_alias = time.time()
-    parsed, open_url, open_ref = _gate_walk(cli, alias_url, debug, debug_fn, trace)
+    if pre_open is not None:
+        t_alias = t_alias_override if t_alias_override is not None else time.time()
+        parsed, open_url, open_ref = pre_open
+    else:
+        parsed, open_url, open_ref, t_alias = _open_alias_page(
+            cli, alias_url, debug, debug_fn, trace, deadline=deadline,
+        )
     _log(debug, debug_fn, "gate open", open_url, "age", round(time.time() - t_alias, 1))
     if parsed["payload"].get("ip") != target:
         raise GateError(
@@ -1003,10 +1319,19 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
             % (parsed["payload"].get("ip"), target)
         )
     # Wait for the alias session cooldown, pinging the pinned stream so the
-    # edge provider stays attached.  Then reload the open page for a fresh
-    # signed token right before solving.
+    # edge provider stays attached.  The open page's Turnstile parameters are
+    # stable for the session; after solving, reload it for a fresh signed
+    # arolinks token and post once the page's 10s gate timer has elapsed.
     def ping_until(age):
+        rem0 = age - (time.time() - t_alias)
+        if rem0 > 5:
+            print(
+                f"[vp] vplink: waiting {int(rem0)}s for gate cooldown...",
+                file=sys.stderr, flush=True,
+            )
         while time.time() - t_alias < age:
+            if deadline is not None and time.time() >= deadline:
+                raise GateError("vplink gate deadline reached")
             time.sleep(min(12.0, max(0.0, age - (time.time() - t_alias))))
             try:
                 cli.request(
@@ -1023,10 +1348,76 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
     final_page = None
     token = None
     solver_cookies = []
-    max_attempts = SOLVER_ATTEMPTS_RESOLVR if use_resolvr else 3
+    solve_page = parsed
+    max_attempts = SOLVER_ATTEMPTS_RESOLVR if use_resolvr else 4
     while attempts < max_attempts:
-        # Fetch a fresh open page under the same session; its signed
-        # arolinks token is what the worker validates for freshness.
+        _log(debug, debug_fn, "solve token age",
+             round(time.time() - (solve_page["payload"].get("ts") or time.time()), 1),
+             "session age", round(time.time() - t_alias, 1))
+        if attempts == 0:
+            print(
+                f"[vp] vplink: solving verification (attempt 1/{max_attempts})...",
+                file=sys.stderr, flush=True,
+            )
+        else:
+            print(
+                f"[vp] vplink: solving verification (attempt {attempts + 1}/{max_attempts})...",
+                file=sys.stderr, flush=True,
+            )
+        if use_resolvr:
+            solved = solve_resolvr(
+                edge, open_url, solve_page, resolvr_key, debug, debug_fn,
+                timeout=SOLVER_TIMEOUT_S,
+            )
+        else:
+            solved = solve_turnstile(
+                edge, open_url, solve_page, debug, debug_fn, timeout=SOLVER_TIMEOUT_S,
+                target_ip=target,
+            )
+        attempts += 1
+        if solved and solved.get("token"):
+            # The Turnstile widget parameters (sitekey/action/cData) stay
+            # stable across reloads of the same alias session, while the
+            # signed arolinks token is per-response.  Solve first, then fetch
+            # a fresh signed page and post once its 10s gate timer has aged
+            # about 11s.  This keeps the worker's freshness window satisfied
+            # regardless of how long the browser solve itself took.
+            st, rh, setc, fresh_txt = cli.request(
+                "GET", open_url,
+                headers={
+                    "Referer": open_ref,
+                    "User-Agent": UA,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                },
+            )
+            if st != 200:
+                _log(debug, debug_fn, "fresh page after solve HTTP", st)
+                continue
+            fresh_page = parse_gate_page(fresh_txt)
+            if not fresh_page:
+                _log(debug, debug_fn, "fresh page after solve had no go-link form")
+                continue
+            if fresh_page["payload"].get("ip") != target:
+                raise GateError("fresh token IP does not match pinned edge exit")
+            if (
+                fresh_page["sitekey"] != solve_page["sitekey"]
+                or fresh_page["action"] != solve_page["action"]
+                or fresh_page["cdata"] != solve_page["cdata"]
+            ):
+                _log(debug, debug_fn, "captcha params changed on fresh page; re-solving")
+                solve_page = fresh_page
+                continue
+            solver_ip = solved.get("proxy_ip") or ""
+            if solver_ip and solver_ip != target:
+                _log(debug, debug_fn, "turnstile exit differs", solver_ip,
+                     "pinned", target)
+            token = solved["token"]
+            solver_cookies = solved.get("cookies") or []
+            final_page = fresh_page
+            break
+        _log(debug, debug_fn, "turnstile attempt", attempts, "failed")
+        # Fetch a fresh page for the next solve attempt; this also rescues a
+        # session that rolled its Turnstile sitekey/cData parameters.
         st, rh, setc, page_txt = cli.request(
             "GET", open_url,
             headers={
@@ -1035,36 +1426,10 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             },
         )
-        if st != 200:
-            raise GateError(f"vplink fresh open page HTTP {st}")
-        page = parse_gate_page(page_txt)
-        if not page:
-            raise GateError("vplink fresh open page had no go-link form")
-        if page["payload"].get("ip") != target:
-            raise GateError("fresh token IP does not match pinned edge exit")
-        tok_ts = page["payload"].get("ts") or time.time()
-        _log(debug, debug_fn, "fresh token age", round(time.time() - tok_ts, 1),
-             "session age", round(time.time() - t_alias, 1))
-        if use_resolvr:
-            solved = solve_resolvr(
-                edge, open_url, page, resolvr_key, debug, debug_fn,
-                timeout=SOLVER_TIMEOUT_S,
-            )
-        else:
-            solved = solve_turnstile(
-                edge, open_url, page, debug, debug_fn, timeout=SOLVER_TIMEOUT_S
-            )
-        attempts += 1
-        if solved and solved.get("token"):
-            solver_ip = solved.get("proxy_ip") or ""
-            if solver_ip and solver_ip != target:
-                _log(debug, debug_fn, "turnstile exit differs", solver_ip,
-                     "pinned", target)
-            token = solved["token"]
-            solver_cookies = solved.get("cookies") or []
-            final_page = page
-            break
-        _log(debug, debug_fn, "turnstile attempt", attempts, "failed")
+        if st == 200:
+            next_page = parse_gate_page(page_txt)
+            if next_page and next_page["payload"].get("ip") == target:
+                solve_page = next_page
     if not token or not final_page:
         raise GateError("VPLINK Turnstile was not solved")
     tok_ts = final_page["payload"].get("ts") or time.time()
@@ -1074,6 +1439,11 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
          "session age", round(time.time() - t_alias, 1),
          "token age", round(time.time() - tok_ts, 1))
     if rem > 0:
+        if rem > 5:
+            print(
+                f"[vp] vplink: waiting {int(rem)}s for gate timer...",
+                file=sys.stderr, flush=True,
+            )
         time.sleep(rem)
     # Cloudflare challenges POST /links/go directly; the fair-play solution
     # is the clearance cookie issued by the Turnstile solve we just completed
@@ -1083,6 +1453,11 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
         if "vplink.in" in dom:
             attrs = f"domain={c.get('domain') or '.vplink.in'}; path={c.get('path') or '/'}"
             cli.jar.add_set_cookies("vplink.in", [f"{c['name']}={c['value']}; {attrs}"])
+    # The page JS sets these anti-adblock/session cookies before the form is
+    # submitted; the worker rejects the go request with {"url":"#"} without them.
+    cli.jar.add_set_cookies(VPLINK_HOST, ["ab=2; path=/", "PHPREFS=full; path=/"])
+    _log(debug, debug_fn, "post cookies",
+         [(c[0], c[2]) for c in cli.jar.cookies if c[1] == VPLINK_HOST])
     vals = dict(final_page["fields"])
     vals["_method"] = "POST"
     vals["arolinks_sec_token"] = final_page["arotok"]
@@ -1109,7 +1484,7 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
         "dnt": "1",
     }
     st, rh, setc, resp = cli.request(
-        "POST", "https://vplink.in/links/go/", headers=headers, body=body
+        "POST", "https://vplink.in/links/go", headers=headers, body=body
     )
     _log(debug, debug_fn, "links/go", st, (resp or "")[:160])
     if st != 200:
@@ -1121,10 +1496,15 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
     red = payload.get("url") or ""
     if not red or not red.startswith(("http", "/")):
         raise GateError("vplink links/go did not return a destination URL")
+    if TELEGRAM_DEST_RE.match(red):
+        final = urllib.parse.urljoin(open_url, red)
+        trace.append(final)
+        return {"ok": True, "url": final, "handled": True,
+                "via": "vplink-gate", "trace": trace}
     if "redirect.php" not in red:
         raise GateError("vplink links/go returned no redirect token")
-    # /links/go/ and /redirect.php/ avoid Cloudflare's edge challenge on the
-    # literal paths; the CakePHP routes are identical.
+    # /redirect.php/ avoids Cloudflare's literal-path edge challenge while
+    # still reaching the same CakePHP redirect route.
     parts = urllib.parse.urlsplit(urllib.parse.urljoin(open_url, red))
     rpath = parts.path
     if rpath == "/redirect.php":
@@ -1143,6 +1523,10 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
     if st not in (301, 302, 303, 307, 308) or not loc:
         raise GateError(f"vplink redirect.php HTTP {st} without Location")
     finish = urllib.parse.urljoin(redirect_url, loc)
+    if TELEGRAM_DEST_RE.match(finish):
+        trace.append(finish)
+        return {"ok": True, "url": finish, "handled": True,
+                "via": "vplink-gate", "trace": trace}
     if "freeshare" not in finish and "telegram" not in finish and "t.me" not in finish:
         raise GateError("vplink redirect landed on an unexpected host")
     trace.append(finish)
@@ -1172,11 +1556,11 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
     floc = frh.get("location")
     if fst in (301, 302, 303, 307, 308) and floc:
         final = urllib.parse.urljoin(finish, floc)
-        if re.match(r"^https?://(?:t|telegram)\.me/", final, re.I):
+        if TELEGRAM_DEST_RE.match(final):
             return {"ok": True, "url": final, "handled": True,
                     "via": "vplink-gate", "trace": trace}
         fhost = (urllib.parse.urlparse(final).hostname or "").lower()
-        if (fhost == VPLINK_HOST or fhost.endswith("." + VPLINK_HOST)) and depth < 2:
+        if (fhost == VPLINK_HOST or fhost.endswith("." + VPLINK_HOST)) and depth < 4:
             trace.append(final)
             return _resolve_gate_session(
                 cli, final, debug, debug_fn, trace, depth + 1, deadline=deadline,
@@ -1185,7 +1569,7 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
         raise GateError("finish redirected to " + final[:120])
     if fst == 200 and "Almost there" in (fbody or ""):
         m = re.search(r"href=[\"']([^\"']*/finish\?[^\"']*recover=1[^\"']*)[\"']", fbody, re.I)
-        if m and depth < 2:
+        if m and depth < 4:
             cont = urllib.parse.urljoin(finish, html.unescape(m.group(1)).replace("&amp;", "&"))
             r2st, r2h, r2setc, r2body = cli.request(
                 "GET", cont, headers={"User-Agent": UA, "Referer": finish}
@@ -1194,7 +1578,7 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
             _log(debug, debug_fn, "finish recover", r2st, (r2loc or "")[:160])
             if r2st in (301, 302, 303, 307, 308) and r2loc:
                 nxt = urllib.parse.urljoin(cont, r2loc)
-                if re.match(r"^https?://(?:t|telegram)\.me/", nxt, re.I):
+                if TELEGRAM_DEST_RE.match(nxt):
                     return {"ok": True, "url": nxt, "handled": True,
                             "via": "vplink-gate", "trace": trace}
                 if VPLINK_HOST in (urllib.parse.urlparse(nxt).hostname or ""):
@@ -1208,6 +1592,55 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
     raise GateError(f"freeshare finish rejected the token (HTTP {fst}, {len(fbody)} bytes)")
 
 
+def resolve_vplink_direct(url: str, proxy_url: str = "", debug: bool = False,
+                          debug_fn=None, timeout: float = 20.0,
+                          use_resolvr: bool = False,
+                          resolvr_key: str = "") -> dict:
+    """Resolve a direct vplink.in/<alias> link through the /links/go gate."""
+    trace = []
+    if not proxy_url:
+        return {"ok": False, "handled": False, "url": None,
+                "error": "no proxy for direct vplink gate", "trace": trace}
+    last_error = "vplink direct gate failed"
+    deadline = time.time() + TOTAL_DEADLINE_S
+    variants = _proxy_variants(proxy_url)
+    for variant in variants:
+        if time.time() >= deadline:
+            last_error = "vplink direct gate deadline reached"
+            break
+        edge = EdgeProxy(variant, timeout=timeout)
+        try:
+            ip = edge.probe_ip(VPLINK_HOST)
+        except Exception as e:
+            last_error = str(e)
+            continue
+        if not ip:
+            continue
+        cli = PinnedClient(edge, ip)
+        attempt_trace = []
+        try:
+            cli._conn(VPLINK_HOST)
+            result = _resolve_gate_session(
+                cli, url, debug, debug_fn, attempt_trace,
+                deadline=deadline, use_resolvr=use_resolvr,
+                resolvr_key=resolvr_key,
+            )
+            result["handled"] = True
+            result["trace"] = attempt_trace
+            return result
+        except Exception as e:
+            last_error = str(e)
+            _log(debug, debug_fn, "direct gate failed", ip, str(e)[:160])
+            trace = attempt_trace or [url]
+        finally:
+            try:
+                cli.close()
+            except Exception:
+                pass
+    return {"ok": False, "handled": True, "url": None,
+            "error": last_error, "trace": trace or [url]}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Resolve a LinkForge freeshare token through the VPLINK /links/go gate")
     ap.add_argument("token")
@@ -1217,12 +1650,22 @@ def main(argv=None):
     ap.add_argument("--resolvr", action="store_true",
                     help="solve the gate Turnstile with Resolvr (2 attempts)")
     ap.add_argument("--resolvr-key", default="")
+    ap.add_argument("--direct", action="store_true",
+                    help="resolve a direct vplink.in alias URL")
     args = ap.parse_args(argv)
-    res = resolve_linkforge_token(
-        args.token, args.proxy, debug=args.debug or bool(os.environ.get("VP_DEBUG")),
-        debug_fn=None, timeout=args.timeout, use_resolvr=args.resolvr,
-        resolvr_key=args.resolvr_key or os.environ.get("RESOLVR_API_KEY", ""),
-    )
+    dbg = args.debug or bool(os.environ.get("VP_DEBUG"))
+    rkey = args.resolvr_key or os.environ.get("RESOLVR_API_KEY", "")
+    if args.direct:
+        res = resolve_vplink_direct(
+            args.token, args.proxy, debug=dbg, debug_fn=None,
+            timeout=args.timeout, use_resolvr=args.resolvr, resolvr_key=rkey,
+        )
+    else:
+        res = resolve_linkforge_token(
+            args.token, args.proxy, debug=dbg,
+            debug_fn=None, timeout=args.timeout, use_resolvr=args.resolvr,
+            resolvr_key=rkey,
+        )
     print(json.dumps(res))
     return 0 if res.get("ok") else 1
 
