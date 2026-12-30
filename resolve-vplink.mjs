@@ -531,8 +531,9 @@ const learnMoreOf = (h) =>
   h.match(/href=["']([^"']*learn_more\.php[^"']*)["']/i)?.[1] || null;
 
 const btn7Of = (h) =>
-  h.match(/<a[^>]*id=["']btn7["'][^>]*href=["']([^"']+)["']/i)?.[1] ||
-  h.match(/<a[^>]*href=["']([^"']+)["'][^>]*id=["']btn7["']/i)?.[1] ||
+  h.match(/<a[^>]*id=["'](?:btn7|btn1)["'][^>]*href=["']([^"']+)["']/i)?.[1] ||
+  h.match(/<a[^>]*href=["']([^"']+)["'][^>]*id=["'](?:btn7|btn1)["']/i)?.[1] ||
+  h.match(/<a[^>]*href=["']([^"']*(?:\/readmore|learn_more\.php)[^"']*)["']/i)?.[1] ||
   null;
 
 const isOpeningPage = (h) => h.includes('Please Wait') && h.includes('Opening Link');
@@ -1724,7 +1725,7 @@ async function resolveBypasser(start, opts) {
     if (proof !== null) postData.js_proof = proof;
     postData.answer = answer;
     if (opts.autoWait !== false) {
-      const remain = 4000 - (Date.now() - gateStarted);
+      const remain = 4500 - (Date.now() - gateStarted);
       if (remain > 0) await sleep(remain);
     }
     const postStarted = Date.now();
@@ -5819,6 +5820,15 @@ async function resolveVplinkImpl(inputUrl, options = {}) {
     return resolveLinkforge(start, opts);
   }
 
+  try {
+    const earlyHost = new URL(start).hostname.toLowerCase();
+    if (isSafelinkAliasHost(earlyHost) && resolveProxy(opts)) {
+      const direct = tryVplinkDirect(start, opts);
+      if (direct) return direct;
+      jar.clear();
+    }
+  } catch {}
+
   if (opts.fast !== false) {
     let fast = null;
     const variants = linkforgeProxyVariants(opts);
@@ -5929,6 +5939,9 @@ async function resolveVplinkImpl(inputUrl, options = {}) {
       emulateContinueClick(html);
 
       let lmUrl = lm;
+      if (!lmUrl && b7 && !/^javascript:/i.test(b7)) {
+        lmUrl = b7;
+      }
       if (!lmUrl) {
         const u = new URL(cur);
         const seg = u.pathname.split('/').filter(Boolean)[0] || '';

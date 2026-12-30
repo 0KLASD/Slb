@@ -389,6 +389,7 @@ class PinnedClient:
         self.jar = CookieStore()
         self.ua = UA
         self.clearance = None
+        self.gate_host = VPLINK_HOST
 
     def _conn(self, host: str):
         st = self.conns.get(host)
@@ -797,7 +798,8 @@ def solve_antiturnstile(origin_url: str, page: dict, debug: bool, debug_fn,
 
 
 def solve_cloudflare_clearance(proxy_url: str, debug: bool, debug_fn,
-                                timeout: float = 35.0):
+                                timeout: float = 35.0,
+                                host: str = VPLINK_HOST):
     """Solve the /links/go Cloudflare managed challenge locally.
 
     Uses proofofbots/cloudflare-challenge-solver (no browser) and returns the
@@ -816,7 +818,7 @@ def solve_cloudflare_clearance(proxy_url: str, debug: bool, debug_fn,
         return None
     try:
         res = cf_solve(
-            "https://vplink.in/links/go",
+            f"https://{host}/links/go",
             proxy=proxy_url,
             wait=max(20.0, min(float(timeout), 45.0)),
             clearance_only=True,
@@ -1299,6 +1301,7 @@ def _open_alias_page(cli: PinnedClient, alias_url: str, debug: bool, debug_fn,
     """
     if not trace or trace[-1] != alias_url:
         trace.append(alias_url)
+    host = getattr(cli, "gate_host", VPLINK_HOST) or VPLINK_HOST
     ua = getattr(cli, "ua", UA)
     t_alias = time.time()
     headers = {
@@ -1324,10 +1327,13 @@ def _open_alias_page(cli: PinnedClient, alias_url: str, debug: bool, debug_fn,
     # (refrer is scoped to /links/go).  The real gate chain ends at the
     # partner's learn_more.php hop, so prime those cookies with that referer
     # before waiting; /links/go rejects the form with {"url":"#"} otherwise.
-    gp = urllib.parse.urlsplit(gate_url)
-    seg = (gp.path or "/").strip("/").split("/")[0]
-    learn_path = f"/{seg}/learn_more.php" if seg else "/learn_more.php"
-    learn_url = f"{gp.scheme or 'https'}://{gp.netloc}{learn_path}"
+    if host == VPLINK_HOST:
+        gp = urllib.parse.urlsplit(gate_url)
+        seg = (gp.path or "/").strip("/").split("/")[0]
+        learn_path = f"/{seg}/learn_more.php" if seg else "/learn_more.php"
+        learn_url = f"{gp.scheme or 'https'}://{gp.netloc}{learn_path}"
+    else:
+        learn_url = gate_url
     try:
         cli.request(
             "GET", alias_url,
@@ -1363,7 +1369,7 @@ def _open_alias_page(cli: PinnedClient, alias_url: str, debug: bool, debug_fn,
             break
         try:
             cli.request(
-                "GET", f"https://{VPLINK_HOST}/cdn-cgi/speculation",
+                "GET", f"https://{host}/cdn-cgi/speculation",
                 headers={"Accept": "text/event-stream"},
             )
         except Exception:
@@ -1403,7 +1409,7 @@ def _open_alias_page(cli: PinnedClient, alias_url: str, debug: bool, debug_fn,
         time.sleep(2.0)
         try:
             cli.request(
-                "GET", f"https://{VPLINK_HOST}/cdn-cgi/speculation",
+                "GET", f"https://{host}/cdn-cgi/speculation",
                 headers={"Accept": "text/event-stream"},
             )
         except Exception:
@@ -1424,9 +1430,11 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
                           t_alias_override: float | None = None) -> dict:
     if deadline is not None and time.time() > deadline:
         raise GateError("vplink gate deadline reached")
+    host = getattr(cli, "gate_host", VPLINK_HOST) or VPLINK_HOST
     if depth == 0 and use_local_solver and getattr(cli, "clearance", None) is None:
         clearance = solve_cloudflare_clearance(
             cli.proxy.url, debug, debug_fn, timeout=SOLVER_TIMEOUT_S,
+            host=host,
         )
         if clearance:
             if clearance["exit_ip"] != cli.target_ip:
@@ -1601,14 +1609,14 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
         clr = getattr(cli, "clearance", None)
         if clr:
             cli.jar.add_set_cookies(
-                VPLINK_HOST,
+                host,
                 [f"{c['name']}={c['value']}; path=/" for c in clr.get("cookies") or []],
             )
         # The page JS sets these anti-adblock/session cookies before the form is
         # submitted; the worker rejects the go request with {"url":"#"} without them.
-        cli.jar.add_set_cookies(VPLINK_HOST, ["ab=2; path=/", "PHPREFS=full; path=/"])
+        cli.jar.add_set_cookies(host, ["ab=2; path=/", "PHPREFS=full; path=/"])
         _log(debug, debug_fn, "post cookies",
-             [(c[0], c[2]) for c in cli.jar.cookies if c[1] == VPLINK_HOST])
+             [(c[0], c[2]) for c in cli.jar.cookies if c[1] == host])
         vals = dict(page_val["fields"])
         vals["_method"] = "POST"
         vals["arolinks_sec_token"] = page_val["arotok"]
@@ -1630,7 +1638,7 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
             "Accept-Language": headers.get("accept-language", "en-US,en;q=0.9"),
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
             "X-Requested-With": "XMLHttpRequest",
-            "Origin": "https://vplink.in",
+            "Origin": f"https://{host}",
             "Referer": open_url,
             "sec-ch-ua": headers.get("sec-ch-ua", '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"'),
             "sec-ch-ua-mobile": headers.get("sec-ch-ua-mobile", "?0"),
@@ -1645,7 +1653,7 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
             "dnt": "1",
         })
         return cli.request(
-            "POST", "https://vplink.in/links/go", headers=headers, body=body
+            "POST", f"https://{host}/links/go", headers=headers, body=body
         )
 
     st, rh, setc, resp = post_go(token, solver_cookies, final_page)
@@ -1826,6 +1834,7 @@ def resolve_vplink_direct(url: str, proxy_url: str = "", debug: bool = False,
                           use_local_solver: bool = True) -> dict:
     """Resolve a direct vplink.in/<alias> link through the /links/go gate."""
     trace = []
+    host = (urllib.parse.urlparse(url).hostname or VPLINK_HOST).lower()
     if not proxy_url:
         return {"ok": False, "handled": False, "url": None,
                 "error": "no proxy for direct vplink gate", "trace": trace}
@@ -1838,13 +1847,14 @@ def resolve_vplink_direct(url: str, proxy_url: str = "", debug: bool = False,
             break
         edge = EdgeProxy(variant, timeout=timeout)
         try:
-            ip = edge.probe_ip(VPLINK_HOST)
+            ip = edge.probe_ip(host)
         except Exception as e:
             last_error = str(e)
             continue
         if not ip:
             continue
         cli = PinnedClient(edge, ip)
+        cli.gate_host = host
         attempt_trace = []
         try:
             cli._conn(VPLINK_HOST)

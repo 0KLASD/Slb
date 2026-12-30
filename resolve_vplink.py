@@ -360,10 +360,15 @@ def learn_more_of(h: str):
 
 def btn7_of(h: str):
     m = re.search(
-        r"""<a[^>]*id=["']btn7["'][^>]*href=["']([^"']+)["']""", h, re.I
+        r"""<a[^>]*id=["'](?:btn7|btn1)["'][^>]*href=["']([^"']+)["']""", h, re.I
     ) or re.search(
-        r"""<a[^>]*href=["']([^"']+)["'][^>]*id=["']btn7["']""", h, re.I
+        r"""<a[^>]*href=["']([^"']+)["'][^>]*id=["'](?:btn7|btn1)["']""", h, re.I
     )
+    if not m:
+        m = re.search(
+            r"""<a[^>]*href=["']([^"']*(?:/readmore|learn_more\.php)[^"']*)["']""",
+            h, re.I,
+        )
     return m.group(1) if m else None
 
 
@@ -1376,7 +1381,7 @@ def _resolve_bypasser(start: str, opts: dict):
         post_data["js_proof"] = proof
     post_data["answer"] = answer
     if opts.get("auto_wait", True):
-        remain = 4.0 - (time.time() - gate_started)
+        remain = 4.5 - (time.time() - gate_started)
         if remain > 0:
             time.sleep(remain)
     post_started = time.time()
@@ -2032,6 +2037,8 @@ def _resolve_slow(start: str, opts: dict) -> dict:
             emulate_continue_click(html)
 
             lm_url = lm
+            if not lm_url and b7 and not b7.lower().startswith("javascript:"):
+                lm_url = b7
             if not lm_url:
                 u = urlparse(cur)
                 seg = u.path.strip("/").split("/")[0] if u.path.strip("/") else ""
@@ -5535,6 +5542,56 @@ def _resolve_vplink_impl(input_url: str, options: dict | None = None) -> dict:
 
     if _is_linkforge_url(start):
         return _resolve_linkforge(start, opts)
+
+    try:
+        _early_host = (urlparse(start).hostname or "").lower()
+    except Exception:
+        _early_host = ""
+    if _is_safelink_alias_host(_early_host) and opts.get("proxy"):
+        try:
+            import vplink_gate
+            _rk = ""
+            _ur = False
+            if opts.get("resolvr", True):
+                _rk = _resolvr_key(opts) or ""
+                _ur = bool(_rk)
+            _res = vplink_gate.resolve_vplink_direct(
+                start,
+                opts.get("proxy") or "",
+                debug=DEBUG,
+                debug_fn=(debug if DEBUG else None),
+                timeout=float(opts.get("timeout", 20.0)),
+                use_resolvr=_ur,
+                resolvr_key=_rk,
+                use_antiturnstile=bool(opts.get("antiturnstile", True)),
+                use_local_solver=bool(opts.get("local_solver", True)),
+            )
+        except Exception as e:
+            debug("safelink alias gate failed:", str(e)[:140])
+            _res = None
+        if _res and _res.get("handled"):
+            _urls = _res.get("trace") or [start]
+            _trace = [{"hop": i + 1, "url": u} for i, u in enumerate(_urls)]
+            if _res.get("ok") and _res.get("url"):
+                _out = {
+                    "ok": True,
+                    "url": _res["url"],
+                    "via": _res.get("via", "vplink-gate"),
+                    "steps": len(_trace),
+                    "trace": _trace,
+                }
+                _p = _telegram_start(_out["url"])
+                if _p:
+                    _out["start"] = _p
+                return _out
+            return {
+                "ok": False,
+                "url": None,
+                "steps": len(_trace),
+                "trace": _trace,
+                "error": "vplink gate did not return a per-code destination: "
+                         + str(_res.get("error") or "unknown error"),
+            }
 
     if opts["fast"]:
         fast = None

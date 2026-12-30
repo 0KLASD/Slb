@@ -302,7 +302,9 @@ this flow. It pins every request to one bringyour exit IP and:
    request) while keeping the pinned edge connection alive, then requests the
    alias with that gate `Referer` to get the open page. Direct
    `vplink.in/<code>` links use this same gate session after the fast path
-   misses;
+   misses, and `arolinks.com/<code>` aliases (for example from new bypasser
+   chains) use the exact same pinned cooldown + `/links/go` gate on their own
+   domain;
 2. solves the page's Turnstile action/cData with the **AntiTurnstile gateway
    first** (these widget parameters stay stable for the alias session), then
    reloads the open page for a fresh signed `arolinks_sec_token` and waits out
