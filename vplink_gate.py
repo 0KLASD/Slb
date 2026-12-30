@@ -54,6 +54,7 @@ UA = (
     "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 )
 FREESHARE_HOST = "freeshare.thankyoucloudflare.workers.dev"
+BYPASSER_HOST = "bypasser.culturedalliance.workers.dev"
 VPLINK_HOST = "vplink.in"
 # The worker checks how old the alias session/signature is.  Measured runs
 # reject at ~100s and succeed at 105-110s; leave a little clock headroom.
@@ -80,6 +81,17 @@ def _log(enabled: bool, debug_fn, *args):
 
 class GateError(RuntimeError):
     pass
+
+
+def _is_bypasser_completion(url: str) -> bool:
+    try:
+        u = urllib.parse.urlsplit(url or "")
+        return (
+            (u.hostname or "").lower() == BYPASSER_HOST
+            and re.match(r"^/c/[^/]+/?$", u.path or "") is not None
+        )
+    except Exception:
+        return False
 
 
 def _proxy_parts(proxy_url: str):
@@ -1496,10 +1508,10 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
     red = payload.get("url") or ""
     if not red or not red.startswith(("http", "/")):
         raise GateError("vplink links/go did not return a destination URL")
-    if TELEGRAM_DEST_RE.match(red):
-        final = urllib.parse.urljoin(open_url, red)
-        trace.append(final)
-        return {"ok": True, "url": final, "handled": True,
+    red_abs = urllib.parse.urljoin(open_url, red)
+    if TELEGRAM_DEST_RE.match(red_abs) or _is_bypasser_completion(red_abs):
+        trace.append(red_abs)
+        return {"ok": True, "url": red_abs, "handled": True,
                 "via": "vplink-gate", "trace": trace}
     if "redirect.php" not in red:
         raise GateError("vplink links/go returned no redirect token")
@@ -1523,7 +1535,7 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
     if st not in (301, 302, 303, 307, 308) or not loc:
         raise GateError(f"vplink redirect.php HTTP {st} without Location")
     finish = urllib.parse.urljoin(redirect_url, loc)
-    if TELEGRAM_DEST_RE.match(finish):
+    if TELEGRAM_DEST_RE.match(finish) or _is_bypasser_completion(finish):
         trace.append(finish)
         return {"ok": True, "url": finish, "handled": True,
                 "via": "vplink-gate", "trace": trace}
@@ -1556,7 +1568,8 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
     floc = frh.get("location")
     if fst in (301, 302, 303, 307, 308) and floc:
         final = urllib.parse.urljoin(finish, floc)
-        if TELEGRAM_DEST_RE.match(final):
+        if TELEGRAM_DEST_RE.match(final) or _is_bypasser_completion(final):
+            trace.append(final)
             return {"ok": True, "url": final, "handled": True,
                     "via": "vplink-gate", "trace": trace}
         fhost = (urllib.parse.urlparse(final).hostname or "").lower()
@@ -1578,7 +1591,8 @@ def _resolve_gate_session(cli: PinnedClient, alias_url: str, debug: bool, debug_
             _log(debug, debug_fn, "finish recover", r2st, (r2loc or "")[:160])
             if r2st in (301, 302, 303, 307, 308) and r2loc:
                 nxt = urllib.parse.urljoin(cont, r2loc)
-                if TELEGRAM_DEST_RE.match(nxt):
+                if TELEGRAM_DEST_RE.match(nxt) or _is_bypasser_completion(nxt):
+                    trace.append(nxt)
                     return {"ok": True, "url": nxt, "handled": True,
                             "via": "vplink-gate", "trace": trace}
                 if VPLINK_HOST in (urllib.parse.urlparse(nxt).hostname or ""):
