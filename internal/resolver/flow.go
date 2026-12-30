@@ -79,6 +79,10 @@ func (r *Resolver) resolveImpl(input string, depth int) Result {
 		if h == LinkforgeHost || strings.HasSuffix(h, ".shortners.workers.dev") {
 			return r.finalize(r.resolveLinkforge(start), depth)
 		}
+		if isSafelinkAliasHost(h) && r.Opts.Proxy != "" {
+			res := r.resolveVplinkDirect(start, []TraceEntry{})
+			return r.finalize(res, depth)
+		}
 	}
 
 	if r.Opts.Fast {

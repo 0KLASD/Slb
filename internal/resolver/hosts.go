@@ -280,7 +280,7 @@ func (r *Resolver) resolveBypasser(start string, trace []TraceEntry) (Result, bo
 	addTrace(&trace, verifyURL)
 	form := url.Values{"ct": {ct}, "js_proof": {proof}, "answer": {answer}}
 	if r.Opts.AutoWait {
-		if remain := 4*time.Second - time.Since(gateStarted); remain > 0 {
+		if remain := 4500*time.Millisecond - time.Since(gateStarted); remain > 0 {
 			time.Sleep(remain)
 		}
 	}

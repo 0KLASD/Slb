@@ -131,11 +131,19 @@ type gateSession struct {
 	targetIP  string
 	aliasURL  string
 	proxyURL  string
+	host      string
 	ua        string
 	clearance *ClearanceData
 	tAlias    time.Time
 	deadline  time.Time
 	depth     int
+}
+
+func (g *gateSession) gateHost() string {
+	if g.host != "" {
+		return g.host
+	}
+	return VplinkHost
 }
 
 func (g *gateSession) userAgent() string {
@@ -147,6 +155,7 @@ func (g *gateSession) userAgent() string {
 
 func (r *Resolver) openAliasPage(g *gateSession) (*GatePage, string, string, error) {
 	alias := g.aliasURL
+	host := g.gateHost()
 	headers := map[string]string{"User-Agent": g.userAgent(), "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9"}
 	st, err := g.cli.Request("GET", alias, headers, nil)
 	if err != nil {
@@ -184,6 +193,9 @@ func (r *Resolver) openAliasPage(g *gateSession) (*GatePage, string, string, err
 		learnPath = "/" + seg + "/learn_more.php"
 	}
 	learnURL := fmt.Sprintf("%s://%s%s", pu.Scheme, pu.Host, learnPath)
+	if host != VplinkHost {
+		learnURL = gateURL
+	}
 	// Prime refrer/gt gate cookies exactly as the partner learn_more hop does.
 	primeHeaders := map[string]string{"User-Agent": g.userAgent(), "Accept": "text/html", "Accept-Language": "en-US,en;q=0.9", "Referer": learnURL}
 	_, _ = g.cli.Request("GET", alias, primeHeaders, nil)
@@ -209,7 +221,7 @@ func (r *Resolver) openAliasPage(g *gateSession) (*GatePage, string, string, err
 		if time.Now().After(target) {
 			break
 		}
-		_, _ = g.cli.Request("GET", "https://vplink.in/cdn-cgi/speculation", map[string]string{"User-Agent": g.userAgent(), "Accept": "text/event-stream"}, nil)
+		_, _ = g.cli.Request("GET", "https://"+host+"/cdn-cgi/speculation", map[string]string{"User-Agent": g.userAgent(), "Accept": "text/event-stream"}, nil)
 	}
 	for attempt := 0; attempt < 12; attempt++ {
 		if time.Now().After(g.deadline) {
@@ -237,13 +249,17 @@ func (r *Resolver) openAliasPage(g *gateSession) (*GatePage, string, string, err
 			}
 		}
 		time.Sleep(2 * time.Second)
-		_, _ = g.cli.Request("GET", "https://vplink.in/cdn-cgi/speculation", map[string]string{"User-Agent": g.userAgent(), "Accept": "text/event-stream"}, nil)
+		_, _ = g.cli.Request("GET", "https://"+host+"/cdn-cgi/speculation", map[string]string{"User-Agent": g.userAgent(), "Accept": "text/event-stream"}, nil)
 	}
 	return nil, "", "", fmt.Errorf("vplink open page was not ready")
 }
 
 func (r *Resolver) resolveVplinkDirect(start string, trace []TraceEntry) Result {
 	addTrace(&trace, start)
+	host := hostOf(start)
+	if host == "" {
+		host = VplinkHost
+	}
 	deadline := time.Now().Add(540 * time.Second)
 	for _, variant := range r.ProxyVariants() {
 		if time.Now().After(deadline) {
@@ -253,13 +269,13 @@ func (r *Resolver) resolveVplinkDirect(start string, trace []TraceEntry) Result 
 		if err != nil {
 			continue
 		}
-		ip, err := edge.ProbeIP(VplinkHost, 15*time.Second)
+		ip, err := edge.ProbeIP(host, 15*time.Second)
 		if err != nil || ip == "" {
 			continue
 		}
 		r.Debugf("edge exit %s", ip)
 		cli := httpx.NewPinnedClient(edge, ip)
-		g := &gateSession{cli: cli, targetIP: ip, aliasURL: start, proxyURL: variant, deadline: deadline}
+		g := &gateSession{cli: cli, targetIP: ip, aliasURL: start, proxyURL: variant, host: host, deadline: deadline}
 		res, err := r.resolveGateSession(g, trace)
 		cli.Close()
 		if err == nil {
@@ -276,8 +292,9 @@ func (r *Resolver) resolveGateSession(g *gateSession, trace []TraceEntry) (Resul
 	if time.Now().After(g.deadline) {
 		return Result{}, fmt.Errorf("vplink gate deadline reached")
 	}
+	host := g.gateHost()
 	if g.depth == 0 && r.Opts.LocalSolver && g.clearance == nil {
-		if clr := r.solveCloudflareClearance(g.proxyURL); clr != nil {
+		if clr := r.solveCloudflareClearance(g.proxyURL, host); clr != nil {
 			if clr.ExitIP != g.targetIP {
 				r.Debugf("gate clearance exit %s re-pinning from %s", clr.ExitIP, g.targetIP)
 				g.cli.Close()
@@ -365,11 +382,11 @@ func (r *Resolver) resolveGateSession(g *gateSession, trace []TraceEntry) (Resul
 				name, _ := c["name"].(string)
 				val, _ := c["value"].(string)
 				if name != "" {
-					g.cli.Jar.AddSetCookies(VplinkHost, []string{name + "=" + val + "; path=/"})
+					g.cli.Jar.AddSetCookies(host, []string{name + "=" + val + "; path=/"})
 				}
 			}
 		}
-		g.cli.Jar.AddSetCookies(VplinkHost, []string{"ab=2; path=/", "PHPREFS=full; path=/"})
+		g.cli.Jar.AddSetCookies(host, []string{"ab=2; path=/", "PHPREFS=full; path=/"})
 		r.Debugf("post cookies %d", len(g.cli.Jar.Cookies))
 		vals := url.Values{}
 		for k, v := range pageVal.Fields {
@@ -396,7 +413,7 @@ func (r *Resolver) resolveGateSession(g *gateSession, trace []TraceEntry) (Resul
 		}
 		headers["content-type"] = "application/x-www-form-urlencoded; charset=UTF-8"
 		headers["x-requested-with"] = "XMLHttpRequest"
-		headers["origin"] = "https://vplink.in"
+		headers["origin"] = "https://" + host
 		headers["referer"] = openURL
 		if headers["sec-ch-ua"] == "" {
 			headers["sec-ch-ua"] = `"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"`
@@ -411,7 +428,7 @@ func (r *Resolver) resolveGateSession(g *gateSession, trace []TraceEntry) (Resul
 		headers["sec-fetch-mode"] = "cors"
 		headers["sec-fetch-dest"] = "empty"
 		headers["dnt"] = "1"
-		return g.cli.Request("POST", "https://vplink.in/links/go", headers, []byte(vals.Encode()))
+		return g.cli.Request("POST", "https://"+host+"/links/go", headers, []byte(vals.Encode()))
 	}
 	resp, err := postGo(token, finalPage)
 	if err != nil {
@@ -419,7 +436,7 @@ func (r *Resolver) resolveGateSession(g *gateSession, trace []TraceEntry) (Resul
 	}
 	if usedAnti && resp.Status == 403 && (strings.Contains(strings.ToLower(resp.Text()), "just a moment") || strings.Contains(strings.ToLower(httpx.HeaderGet(resp.Headers, "cf-mitigated")), "challenge")) {
 		r.Debugf("links/go challenged; trying AntiCloudflare clearance")
-		cookieToken := r.solveAntiCloudflare("https://vplink.in/links/go", g.proxyURL)
+		cookieToken := r.solveAntiCloudflare("https://"+host+"/links/go", g.proxyURL)
 		if cookieToken != "" {
 			rawCookies := []string{}
 			for _, part := range strings.Split(cookieToken, ";") {
@@ -493,7 +510,7 @@ func (r *Resolver) resolveGateSession(g *gateSession, trace []TraceEntry) (Resul
 		}
 		if fhostIsVplink(final) && g.depth < 4 {
 			addTrace(&trace, final)
-			ng := &gateSession{cli: g.cli, targetIP: g.targetIP, aliasURL: final, proxyURL: g.proxyURL, ua: g.ua, clearance: g.clearance, deadline: g.deadline, depth: g.depth + 1}
+			ng := &gateSession{cli: g.cli, targetIP: g.targetIP, aliasURL: final, proxyURL: g.proxyURL, host: g.host, ua: g.ua, clearance: g.clearance, deadline: g.deadline, depth: g.depth + 1}
 			return r.resolveGateSession(ng, trace)
 		}
 		return Result{}, fmt.Errorf("finish redirected to %s", final)
@@ -515,7 +532,7 @@ func (r *Resolver) resolveGateSession(g *gateSession, trace []TraceEntry) (Resul
 					}
 					if fhostIsVplink(nxt) {
 						addTrace(&trace, nxt)
-						ng := &gateSession{cli: g.cli, targetIP: g.targetIP, aliasURL: nxt, proxyURL: g.proxyURL, ua: g.ua, clearance: g.clearance, deadline: g.deadline, depth: g.depth + 1}
+						ng := &gateSession{cli: g.cli, targetIP: g.targetIP, aliasURL: nxt, proxyURL: g.proxyURL, host: g.host, ua: g.ua, clearance: g.clearance, deadline: g.deadline, depth: g.depth + 1}
 						return r.resolveGateSession(ng, trace)
 					}
 				}

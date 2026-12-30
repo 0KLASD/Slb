@@ -250,12 +250,15 @@ func findHelperBinary(name string) string {
 	return ""
 }
 
-func (r *Resolver) solveCloudflareClearance(proxyURL string) *ClearanceData {
+func (r *Resolver) solveCloudflareClearance(proxyURL, host string) *ClearanceData {
 	if !r.Opts.LocalSolver || proxyURL == "" {
 		return nil
 	}
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("CLOUDFLARE_SOLVER"))); v == "off" || v == "0" || v == "false" || v == "no" {
 		return nil
+	}
+	if host == "" {
+		host = VplinkHost
 	}
 	bin := findHelperBinary("cf-solve")
 	if bin == "" {
@@ -264,7 +267,7 @@ func (r *Resolver) solveCloudflareClearance(proxyURL string) *ClearanceData {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "https://vplink.in/links/go", "--proxy", proxyURL, "--wait", "35", "--clearance-only", "--json")
+	cmd := exec.CommandContext(ctx, bin, "https://"+host+"/links/go", "--proxy", proxyURL, "--wait", "35", "--clearance-only", "--json")
 	out, err := cmd.Output()
 	if err != nil {
 		r.Debugf("cloudflare clearance solve failed: %v", err)
